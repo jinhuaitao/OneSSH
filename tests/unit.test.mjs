@@ -5,10 +5,23 @@ import { Reader, Writer, concat, toBase64, fromBase64, bytesToHex, equalBytes } 
 import * as C from '../src/ssh/crypto.js';
 import { loadPrivateKey } from '../src/ssh/keys.js';
 import { normalizeHost, isPrivateIP, isPublicHost } from '../src/hostaddr.js';
+import { countryCodeOfCity } from '../public/js/geo.js';
 import * as auth from '../src/auth.js';
 import { makeEnv } from './helpers.mjs';
 
 const b64url = (s) => fromBase64(String(s).replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (String(s).length % 4)) % 4));
+
+/* -------------------------------------------------------------- 城市 → 地区 */
+
+test('countryCodeOfCity：输入城市自动得到 ISO 国家码', () => {
+    for (const [city, cc] of [
+        ['北京', 'CN'], ['上海', 'CN'], ['香港', 'HK'], ['九龙', 'HK'], ['东京', 'JP'],
+        ['大阪', 'JP'], ['首尔', 'KR'], ['新加坡', 'SG'], ['洛杉矶', 'US'], ['伦敦', 'GB'],
+        [' 法兰克福 ', 'DE'], ['东京 Tokyo', 'JP'], ['sydney', ''], ['火星', ''],
+    ]) {
+        assert.equal(countryCodeOfCity(city), cc, city);
+    }
+});
 
 /* ----------------------------------------------------------------- 主机地址 */
 

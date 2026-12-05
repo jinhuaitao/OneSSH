@@ -507,9 +507,63 @@
     min-width: 0;
 }
 .snip .nm {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     font-size: 12px;
     font-weight: 600;
     color: var(--ink);
+}
+.snip-group {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--paper-2);
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+/* 分组标签条：固定在片段列表上方，点一下只看这一组 */
+.snip-groups {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 12px;
+    padding-bottom: 11px;
+    border-bottom: 1px solid var(--line-2);
+}
+.snip-groups button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--ink-2);
+    font-size: 12px;
+    line-height: 1.3;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s;
+}
+.snip-groups button:hover {
+    border-color: #ded6c8;
+    background: var(--paper-2);
+}
+.snip-groups button.on {
+    border-color: #ffc7ae;
+    background: var(--accent-soft);
+    color: var(--accent-dark);
+    font-weight: 600;
+}
+.snip-groups .chip-n {
+    font-size: 10.5px;
+    color: var(--muted);
+}
+.snip-groups button.on .chip-n {
+    color: var(--accent-dark);
 }
 
 @media (max-width: 900px) {

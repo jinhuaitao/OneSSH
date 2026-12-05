@@ -394,6 +394,25 @@ test('代码片段：保存、限制条数、过滤空命令', async () => {
     assert.equal(got.json.snippets.length, 2);
 });
 
+test('代码片段：分组随片段保存，非法字符与超长名称被清洗', async () => {
+    const { env, cookie } = await setupApp();
+    const res = await call(env, '/api/snippets', {
+        method: 'POST',
+        cookie,
+        body: {
+            snippets: [
+                { name: '磁盘', command: 'df -h', group: '运维/日常' },
+                { name: '内存', command: 'free -m', group: 'x'.repeat(80) },
+                { name: '未分组', command: 'uptime' },
+            ],
+        },
+    });
+    assert.equal(res.status, 200, res.text);
+    assert.deepEqual(res.json.snippets.map((s) => s.group), ['运维 日常', 'x'.repeat(40), '']);
+    const got = await call(env, '/api/snippets', { cookie });
+    assert.deepEqual(got.json.snippets.map((s) => s.group), ['运维 日常', 'x'.repeat(40), '']);
+});
+
 /* --------------------------------------------------------------- 路径安全 */
 
 test('日志与已知主机：拒绝路径穿越与非法 key', async () => {

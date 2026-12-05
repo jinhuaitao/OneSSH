@@ -206,6 +206,16 @@ async function saveSnippets(env, snippets) {
     await putJSON(env, 'sys/snippets', bumped(rec, { snippets }));
 }
 
+const SNIPPET_GROUP_MAX = 40;
+
+/** 片段分组：和主机分组一样限制长度，非法控制字符/斜杠折叠成空格，不抛错以免整批写入失败。 */
+function cleanSnippetGroup(v) {
+    return String(v == null ? '' : v)
+        .replace(/[\x00-\x1f\x7f\\/]/g, ' ')
+        .trim()
+        .slice(0, SNIPPET_GROUP_MAX);
+}
+
 async function retagHosts(env, from, to) {
     const pairs = await listJSON(env, 'hosts/');
     const changed = [];
@@ -961,6 +971,7 @@ async function handleApi(request, env, url) {
                     id: /^[a-zA-Z0-9]{1,24}$/.test(String(s.id || '')) ? String(s.id) : 's' + auth.randomHex(4),
                     name: String(s.name || '').slice(0, 60) || s.command.slice(0, 30),
                     command: String(s.command).slice(0, 2000),
+                    group: cleanSnippetGroup(s.group),
                 }));
             await saveSnippets(env, clean);
             return json({ snippets: clean });

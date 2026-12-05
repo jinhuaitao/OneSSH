@@ -1,7 +1,7 @@
 /* WebSSH front-end: auth, host manager, dotted globe, multi-tab terminal. */
 
 import { $, $$, el, esc, icon, toast, api, modal, confirmModal, fmtBytes, fmtDate, timeAgo, initials, PALETTE, copyText, debounce } from './ui.js';
-import { COUNTRIES, CITIES, countryOf, flagOf, regionLabel, locate } from './geo.js';
+import { COUNTRIES, CITIES, countryOf, countryCodeOfCity, flagOf, regionLabel, locate } from './geo.js';
 import { createGlobe } from './globe.js';
 import { createTerminalView } from './term.js';
 import { openFiles } from './files.js';
@@ -743,6 +743,10 @@ function openHostEditor(host) {
 
     /* country + city picker */
     let country = h.country || '';
+    // 记录用户是否手动点过地区按钮：手动选择会清掉自动提示，
+    // 提交时也能区分「明确选了不标注」和「还没来得及自动填」这两种空值。
+    let countryTouched = false;
+    const cityHint = el('div', { class: 'muted-sm', style: 'margin-top:5px' });
 
     // 自己画城市建议，原生 <datalist> 弹层会吃掉紧跟着的那次点击（选地区时点不动）。
     const cityIn = el('input', { type: 'text', value: h.city || '', placeholder: '例如 香港 / 东京', autocomplete: 'off' });
@@ -771,12 +775,26 @@ function openHostEditor(host) {
                 ev.preventDefault();
                 cityIn.value = c.n;
                 citySug.hidden = true;
+                fillCountryFromCity();
             });
             citySug.appendChild(opt);
         }
         citySug.hidden = false;
     };
-    cityIn.addEventListener('input', renderCitySug);
+    const fillCountryFromCity = () => {
+        const cc = countryCodeOfCity(cityIn.value.trim());
+        if (!cc) {
+            cityHint.textContent = '';
+            return;
+        }
+        const co = countryOf(cc);
+        if (cc !== country) selectCountry(cc, { manual: false, fillCity: false, keepSug: true });
+        cityHint.textContent = '已按城市自动填入地区：' + (co ? co.n : cc) + '（可在下方手动修改）';
+    };
+    cityIn.addEventListener('input', () => {
+        renderCitySug();
+        fillCountryFromCity();
+    });
     cityIn.addEventListener('focus', renderCitySug);
     const hideCitySug = (ev) => {
         if (!cityWrap.contains(ev.target)) citySug.hidden = true;
@@ -786,18 +804,23 @@ function openHostEditor(host) {
     const countryGrid = el('div', { class: 'country-pick' });
     const countrySearch = el('input', { type: 'text', placeholder: '搜索国家 / 地区', style: 'margin-bottom:8px' });
     const countryButtons = [];
-    const selectCountry = (code) => {
+    const selectCountry = (code, opts) => {
+        const o = opts || {};
         const prev = countryOf(country);
         country = code;
+        if (o.manual !== false) {
+            countryTouched = true;
+            cityHint.textContent = '';
+        }
         for (const b of countryButtons) {
             const on = b.dataset.code === code;
             b.classList.toggle('on', on);
             b.setAttribute('aria-pressed', on ? 'true' : 'false');
         }
-        citySug.hidden = true;
+        if (!o.keepSug) citySug.hidden = true;
         const co = countryOf(code);
         const typed = cityIn.value.trim();
-        if (co && (!typed || (prev && typed === prev.city))) cityIn.value = co.city;
+        if (o.fillCity !== false && co && (!typed || (prev && typed === prev.city))) cityIn.value = co.city;
     };
     const mkCountry = (code, label, flag) => {
         const btn = el('button', { type: 'button', class: code === country ? 'on' : '', 'aria-pressed': code === country ? 'true' : 'false' }, [
@@ -851,7 +874,7 @@ function openHostEditor(host) {
         field('主机地址', hostIn),
         pwBox,
         keyBox,
-        el('div', { class: 'grid-2' }, [field('地区', countrySearch), field('城市', cityWrap)]),
+        el('div', { class: 'grid-2' }, [field('地区', countrySearch), field('城市', el('div', {}, [cityWrap, cityHint]))]),
         countryGrid,
         el('div', {}, [el('div', { class: 'muted-sm', style: 'margin-bottom:6px', text: '标签颜色' }), swatches]),
         field('备注', noteIn),
@@ -859,6 +882,7 @@ function openHostEditor(host) {
     ]);
 
     const submit = async () => {
+        const city = cityIn.value.trim();
         const payload = {
             name: nameIn.value.trim(),
             group: groupSel.value === '__new' ? '' : groupSel.value,
@@ -866,8 +890,10 @@ function openHostEditor(host) {
             host: hostIn.value.trim(),
             port: parseInt(portIn.value, 10) || 22,
             authType,
-            country,
-            city: cityIn.value.trim(),
+            // 输入事件一般已经填好；这里兜住粘贴/自动填充没触发事件的情况。
+            // 明确点过「不标注」的保持空白，不反过来帮它填上。
+            country: country || (countryTouched ? '' : countryCodeOfCity(city)),
+            city,
             color,
             note: noteIn.value.trim(),
             saveSecret: saveSecret.checked,
@@ -1288,18 +1314,77 @@ function keyEditor(key, after) {
 
 /* -------------------------------------------------------------- snippets */
 
+/** 分组标签值：null=全部，''=未分组，其余为具体分组名 */
+function snippetGroups() {
+    const groups = [];
+    const seen = new Set();
+    let ungrouped = 0;
+    for (const s of state.snippets) {
+        const g = String(s.group || '').trim();
+        if (!g) ungrouped++;
+        else if (!seen.has(g)) {
+            seen.add(g);
+            groups.push(g);
+        }
+    }
+    return { groups, ungrouped };
+}
+
 function openSnippets(onUse) {
     setNav('snippets');
+    let activeGroup = null;
+    const groupBar = el('div', { class: 'snip-groups' });
     const listBox = el('div', { class: 'snip-list' });
+    const inGroup = (s) => {
+        if (activeGroup === null) return true;
+        const g = String(s.group || '').trim();
+        return activeGroup === '' ? !g : g === activeGroup;
+    };
+    const renderGroups = () => {
+        groupBar.textContent = '';
+        if (!state.snippets.length) {
+            groupBar.hidden = true;
+            return;
+        }
+        const { groups, ungrouped } = snippetGroups();
+        if (activeGroup !== null && activeGroup !== '' && !groups.includes(activeGroup)) activeGroup = null;
+        if (activeGroup === '' && !ungrouped) activeGroup = null;
+        groupBar.hidden = false;
+        const chip = (label, value, count) => {
+            const b = el('button', {
+                type: 'button',
+                class: activeGroup === value ? 'on' : '',
+                'aria-pressed': activeGroup === value ? 'true' : 'false',
+            }, [el('span', { text: label }), el('span', { class: 'chip-n', text: String(count) })]);
+            b.addEventListener('click', () => {
+                activeGroup = value;
+                render();
+            });
+            return b;
+        };
+        groupBar.appendChild(chip('全部', null, state.snippets.length));
+        for (const g of groups) {
+            groupBar.appendChild(chip(g, g, state.snippets.filter((s) => String(s.group || '').trim() === g).length));
+        }
+        if (ungrouped) groupBar.appendChild(chip('未分组', '', ungrouped));
+    };
     const render = () => {
+        renderGroups();
         listBox.textContent = '';
         if (!state.snippets.length) {
             listBox.appendChild(el('div', { class: 'empty-hint', html: '还没有代码片段。<br>把常用的命令存成片段，之后在终端里一键发送。' }));
             return;
         }
-        for (const s of state.snippets) {
+        const items = state.snippets.filter(inGroup);
+        if (!items.length) {
+            listBox.appendChild(el('div', { class: 'empty-hint', text: '这个分组里还没有片段。' }));
+            return;
+        }
+        for (const s of items) {
             const cmd = el('div', { class: 'cmd', text: s.command });
             const nm = el('div', { class: 'nm', text: s.name });
+            const g = String(s.group || '').trim();
+            if (g) nm.appendChild(el('span', { class: 'snip-group', text: g }));
             const edit = el('button', { class: 'act icon-only', type: 'button', title: '编辑', html: icon('edit', 14) });
             const del = el('button', { class: 'act icon-only', type: 'button', title: '删除', html: icon('trash', 14) });
             const copy = el('button', { class: 'act icon-only', type: 'button', title: '复制', html: icon('copy', 14) });
@@ -1342,8 +1427,8 @@ function openSnippets(onUse) {
         text: onUse ? '点击片段即可发送到当前会话。' : '点击片段即可复制命令。',
     });
     const m = modal({
-        title: '代码片段',
-        body: el('div', {}, [hint, listBox]),
+        title: '代码片段 · 分组',
+        body: el('div', {}, [groupBar, hint, listBox]),
         footer: foot,
         onClose: () => setNav(state.nav === 'snippets' ? 'overview' : state.nav),
     });
@@ -1353,9 +1438,21 @@ function openSnippets(onUse) {
 
 function snippetEditor(snippet, after) {
     const nameIn = el('input', { type: 'text', value: snippet ? snippet.name : '', placeholder: '例如 查看磁盘占用' });
+    const groupIn = el('input', {
+        type: 'text',
+        value: snippet ? snippet.group || '' : '',
+        placeholder: '选填，例如 运维 / 部署',
+        list: 'snip-group-options',
+    });
+    const groupList = el('datalist', { id: 'snip-group-options' });
+    for (const g of snippetGroups().groups) groupList.appendChild(el('option', { value: g }));
     const cmdIn = el('textarea', { placeholder: 'df -h', style: 'min-height:110px' });
     cmdIn.value = snippet ? snippet.command : '';
-    const body = el('div', { style: 'display:flex;flex-direction:column;gap:12px' }, [field('名称', nameIn), field('命令', cmdIn)]);
+    const body = el('div', { style: 'display:flex;flex-direction:column;gap:12px' }, [
+        field('名称', nameIn),
+        field('分组', el('div', {}, [groupIn, groupList]), '相同分组的片段会归到页面上方同一个标签下'),
+        field('命令', cmdIn),
+    ]);
     const foot = el('div', { style: 'display:flex;gap:8px' }, [
         el('button', { class: 'btn', type: 'button', text: '取消', onclick: () => m.close() }),
         el('button', {
@@ -1369,11 +1466,13 @@ function snippetEditor(snippet, after) {
                     return;
                 }
                 const name = nameIn.value.trim() || command.slice(0, 24);
+                const group = groupIn.value.replace(/[\x00-\x1f\x7f\\/]/g, ' ').trim().slice(0, 40);
                 if (snippet) {
                     snippet.name = name;
                     snippet.command = command;
+                    snippet.group = group;
                 } else {
-                    state.snippets.push({ id: 's' + Date.now().toString(36), name, command });
+                    state.snippets.push({ id: 's' + Date.now().toString(36), name, command, group });
                 }
                 const ok = await persistSnippets();
                 if (!ok) return;

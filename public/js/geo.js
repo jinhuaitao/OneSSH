@@ -161,6 +161,12 @@ export function findCity(name) {
     return null;
 }
 
+/** 城市名 → ISO 国家码；用于添加主机时自动补全地区。未收录的城市返回空串。 */
+export function countryCodeOfCity(name) {
+    const hit = findCity(name);
+    return hit ? hit.c : '';
+}
+
 /**
  * Resolve a host record to a globe position.
  * City wins over country (it is more precise), country is the fallback.
