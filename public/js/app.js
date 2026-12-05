@@ -1,7 +1,7 @@
 /* WebSSH front-end: auth, host manager, dotted globe, multi-tab terminal. */
 
 import { $, $$, el, esc, icon, toast, api, modal, confirmModal, fmtBytes, fmtDate, timeAgo, initials, PALETTE, copyText, debounce } from './ui.js';
-import { COUNTRIES, CITIES, countryOf, flagOf, regionLabel, locate } from './geo.js';
+import { COUNTRIES, CITIES, countryOf, flagOf, regionLabel, locate, findCity, findCityEn } from './geo.js';
 import { createGlobe } from './globe.js';
 import { createTerminalView } from './term.js';
 import { openFiles } from './files.js';
@@ -826,6 +826,58 @@ function openHostEditor(host) {
         for (const b of countryButtons) b.style.display = !q || b.dataset.search.indexOf(q) >= 0 ? '' : 'none';
     });
 
+    /* 地区识别：新主机输入地址后自动填充，任何时候都可以手动同步 */
+    let geoManual = false;
+    let autoFilledFor = '';
+    const geoStatus = el('span', { class: 'geo-status', text: '根据主机地址自动识别国家 / 城市' });
+    const syncGeoBtn = el('button', {
+        class: 'btn sm',
+        type: 'button',
+        html: icon('refresh', 14) + ' 同步国家 / 城市',
+        title: '按当前主机地址重新查询国家与城市',
+    });
+    cityIn.addEventListener('input', () => { geoManual = true; });
+    for (const b of countryButtons) b.addEventListener('click', () => { geoManual = true; });
+
+    const syncGeo = async (quiet) => {
+        const target = hostIn.value.trim();
+        if (!target) {
+            if (!quiet) toast('请先填写主机地址', 'err');
+            return false;
+        }
+        syncGeoBtn.disabled = true;
+        geoStatus.textContent = '正在识别…';
+        try {
+            const res = await api('/api/geo?host=' + encodeURIComponent(target));
+            const code = countryOf(res.country) ? res.country : '';
+            selectCountry(code);
+            const hit = findCityEn(res.city, code) || findCity(res.city);
+            cityIn.value = hit ? hit.n : (res.city || '');
+            citySug.hidden = true;
+            const label = regionLabel({ country: code, city: cityIn.value });
+            geoStatus.textContent = '已识别：' + label;
+            geoManual = false;
+            autoFilledFor = target;
+            if (!quiet) toast('地区已同步：' + label);
+            return true;
+        } catch (e) {
+            geoStatus.textContent = (e && e.message) || '识别失败，请手动填写';
+            if (!quiet) toast(geoStatus.textContent, 'err');
+            return false;
+        } finally {
+            syncGeoBtn.disabled = false;
+        }
+    };
+    syncGeoBtn.addEventListener('click', () => syncGeo(false));
+    hostIn.addEventListener('input', debounce(async () => {
+        if (!isNew || geoManual) return;
+        const target = hostIn.value.trim();
+        if (!target || target === autoFilledFor) return;
+        // 只接受完整 IP 或域名形态，避免对每敲一个字符都发请求
+        if (!/^[a-zA-Z0-9._:\[\]]+$/.test(target) || (!target.includes('.') && !target.includes(':'))) return;
+        await syncGeo(true);
+    }, 800));
+
     let color = h.color || (isNew ? '' : autoColor(h));
     const swatches = el('div', { class: 'swatches' });
     const swatchNodes = PALETTE.map((c) => {
@@ -852,6 +904,7 @@ function openHostEditor(host) {
         pwBox,
         keyBox,
         el('div', { class: 'grid-2' }, [field('地区', countrySearch), field('城市', cityWrap)]),
+        el('div', { class: 'geo-sync-row' }, [syncGeoBtn, geoStatus]),
         countryGrid,
         el('div', {}, [el('div', { class: 'muted-sm', style: 'margin-bottom:6px', text: '标签颜色' }), swatches]),
         field('备注', noteIn),
@@ -928,6 +981,58 @@ async function loadHosts() {
     if (state.filter !== 'all' && !state.hosts.some((h) => h.country === state.filter)) state.filter = 'all';
     renderDash();
     loadGroups();
+}
+
+// 批量同步：按主机地址重新识别全部主机，凭据字段原样带回（后端会保留已保存的密文）
+async function syncAllGeo() {
+    const targets = state.hosts.filter((h) => h.host);
+    if (!targets.length) {
+        toast('没有可同步的主机', 'err');
+        return;
+    }
+    const ok = await confirmModal(
+        '同步地区',
+        '根据主机地址重新识别全部 <b>' + targets.length + '</b> 台主机的国家与城市，会覆盖手动标注。继续吗？',
+        '开始同步'
+    );
+    if (!ok) return;
+    const btn = $('#btn-sync-geo');
+    if (btn) btn.disabled = true;
+    let done = 0;
+    let failed = 0;
+    try {
+        for (const h of targets) {
+            try {
+                const geo = await api('/api/geo?host=' + encodeURIComponent(h.host));
+                const code = countryOf(geo.country) ? geo.country : '';
+                const hit = findCityEn(geo.city, code) || findCity(geo.city);
+                const payload = {
+                    id: h.id,
+                    name: h.name,
+                    group: h.group,
+                    username: h.username,
+                    host: h.host,
+                    port: h.port,
+                    authType: h.authType,
+                    country: code,
+                    city: hit ? hit.n : (geo.city || ''),
+                    color: h.color,
+                    note: h.note,
+                    saveSecret: true,
+                };
+                if (h.credId) payload.credId = h.credId;
+                if (h.keyId) payload.keyId = h.keyId;
+                await api('/api/hosts', { method: 'POST', body: payload });
+                done++;
+            } catch (_) {
+                failed++;
+            }
+        }
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+    await loadHosts();
+    toast('地区同步完成：' + done + ' 台成功' + (failed ? '，' + failed + ' 台失败' : ''), failed ? 'err' : undefined);
 }
 
 async function loadSnippets() {
@@ -1288,6 +1393,12 @@ function keyEditor(key, after) {
 
 /* -------------------------------------------------------------- snippets */
 
+let snippetGroupDlSeq = 0;
+
+function snippetGroup(s) {
+    return String((s && s.group) || '').trim();
+}
+
 function openSnippets(onUse) {
     setNav('snippets');
     const listBox = el('div', { class: 'snip-list' });
@@ -1297,41 +1408,56 @@ function openSnippets(onUse) {
             listBox.appendChild(el('div', { class: 'empty-hint', html: '还没有代码片段。<br>把常用的命令存成片段，之后在终端里一键发送。' }));
             return;
         }
+        // 按分组渲染：未分组的固定排在最后，组名按中文顺序排列
+        const byGroup = new Map();
         for (const s of state.snippets) {
-            const cmd = el('div', { class: 'cmd', text: s.command });
-            const nm = el('div', { class: 'nm', text: s.name });
-            const edit = el('button', { class: 'act icon-only', type: 'button', title: '编辑', html: icon('edit', 14) });
-            const del = el('button', { class: 'act icon-only', type: 'button', title: '删除', html: icon('trash', 14) });
-            const copy = el('button', { class: 'act icon-only', type: 'button', title: '复制', html: icon('copy', 14) });
-            copy.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                copyText(s.command);
-                toast('已复制');
-            });
-            const row = el('div', { class: 'snip', title: s.command }, [el('div', { class: 'grow', style: 'flex:1;min-width:0' }, [nm, cmd]), copy, edit, del]);
-            row.addEventListener('click', (ev) => {
-                if (ev.target.closest('button')) return;
-                if (onUse) {
-                    if (onUse(s.command)) {
-                        m.close();
-                        toast('已发送：' + s.name);
-                    }
-                } else {
+            const g = snippetGroup(s);
+            if (!byGroup.has(g)) byGroup.set(g, []);
+            byGroup.get(g).push(s);
+        }
+        const names = Array.from(byGroup.keys()).sort((a, b) => {
+            if (!a) return 1;
+            if (!b) return -1;
+            return a.localeCompare(b, 'zh-CN');
+        });
+        for (const g of names) {
+            listBox.appendChild(el('div', { class: 'snip-group', text: g || '未分组' }));
+            for (const s of byGroup.get(g)) {
+                const cmd = el('div', { class: 'cmd', text: s.command });
+                const nm = el('div', { class: 'nm', text: s.name });
+                const edit = el('button', { class: 'act icon-only', type: 'button', title: '编辑', html: icon('edit', 14) });
+                const del = el('button', { class: 'act icon-only', type: 'button', title: '删除', html: icon('trash', 14) });
+                const copy = el('button', { class: 'act icon-only', type: 'button', title: '复制', html: icon('copy', 14) });
+                copy.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
                     copyText(s.command);
-                    toast('已复制到剪贴板');
-                }
-            });
-            edit.addEventListener('click', (ev) => {
-                ev.stopPropagation();
-                snippetEditor(s, render);
-            });
-            del.addEventListener('click', async (ev) => {
-                ev.stopPropagation();
-                state.snippets = state.snippets.filter((x) => x.id !== s.id);
-                await persistSnippets();
-                render();
-            });
-            listBox.appendChild(row);
+                    toast('已复制');
+                });
+                const row = el('div', { class: 'snip', title: s.command }, [el('div', { class: 'grow', style: 'flex:1;min-width:0' }, [nm, cmd]), copy, edit, del]);
+                row.addEventListener('click', (ev) => {
+                    if (ev.target.closest('button')) return;
+                    if (onUse) {
+                        if (onUse(s.command)) {
+                            m.close();
+                            toast('已发送：' + s.name);
+                        }
+                    } else {
+                        copyText(s.command);
+                        toast('已复制到剪贴板');
+                    }
+                });
+                edit.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    snippetEditor(s, render);
+                });
+                del.addEventListener('click', async (ev) => {
+                    ev.stopPropagation();
+                    state.snippets = state.snippets.filter((x) => x.id !== s.id);
+                    await persistSnippets();
+                    render();
+                });
+                listBox.appendChild(row);
+            }
         }
     };
     const addBtn = el('button', { class: 'btn', type: 'button', html: icon('plus', 14) + ' 新建片段', onclick: () => snippetEditor(null, render) });
@@ -1353,9 +1479,14 @@ function openSnippets(onUse) {
 
 function snippetEditor(snippet, after) {
     const nameIn = el('input', { type: 'text', value: snippet ? snippet.name : '', placeholder: '例如 查看磁盘占用' });
+    const dlId = 'snippet-groups-' + (++snippetGroupDlSeq);
+    const groupIn = el('input', { type: 'text', value: snippet ? snippetGroup(snippet) : '', placeholder: '例如 运维（可留空）', list: dlId });
+    const dl = el('datalist', { id: dlId });
+    const existing = Array.from(new Set(state.snippets.map(snippetGroup).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    for (const g of existing) dl.appendChild(el('option', { value: g }));
     const cmdIn = el('textarea', { placeholder: 'df -h', style: 'min-height:110px' });
     cmdIn.value = snippet ? snippet.command : '';
-    const body = el('div', { style: 'display:flex;flex-direction:column;gap:12px' }, [field('名称', nameIn), field('命令', cmdIn)]);
+    const body = el('div', { style: 'display:flex;flex-direction:column;gap:12px' }, [field('名称', nameIn), field('分组', groupIn), dl, field('命令', cmdIn)]);
     const foot = el('div', { style: 'display:flex;gap:8px' }, [
         el('button', { class: 'btn', type: 'button', text: '取消', onclick: () => m.close() }),
         el('button', {
@@ -1369,11 +1500,13 @@ function snippetEditor(snippet, after) {
                     return;
                 }
                 const name = nameIn.value.trim() || command.slice(0, 24);
+                const group = groupIn.value.replace(/[\r\n\t]/g, ' ').trim().slice(0, 40);
                 if (snippet) {
                     snippet.name = name;
                     snippet.command = command;
+                    snippet.group = group;
                 } else {
-                    state.snippets.push({ id: 's' + Date.now().toString(36), name, command });
+                    state.snippets.push({ id: 's' + Date.now().toString(36), name, command, group });
                 }
                 const ok = await persistSnippets();
                 if (!ok) return;
@@ -1887,6 +2020,8 @@ function bindStatic() {
 
     const addBtn = $('#btn-add-host');
     if (addBtn) addBtn.addEventListener('click', () => openHostEditor(null));
+    const syncGeoBtn = $('#btn-sync-geo');
+    if (syncGeoBtn) syncGeoBtn.addEventListener('click', syncAllGeo);
     const refresh = $('#btn-refresh');
     if (refresh) refresh.addEventListener('click', () => loadHosts());
 

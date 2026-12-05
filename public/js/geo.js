@@ -161,6 +161,59 @@ export function findCity(name) {
     return null;
 }
 
+/* IP 归属地接口返回英文城市名；这里映射到本项目的中文城市与经纬度。
+   同名城市（如圣何塞 US/CR）用国家代码消歧。 */
+const CITY_EN = {
+    'hong kong': '香港', kowloon: '九龙', macau: '澳门', macao: '澳门',
+    taipei: '台北', kaohsiung: '高雄',
+    beijing: '北京', shanghai: '上海', guangzhou: '广州', shenzhen: '深圳',
+    hangzhou: '杭州', chengdu: '成都', nanjing: '南京', wuhan: '武汉',
+    xian: '西安', "xi'an": '西安', chongqing: '重庆', qingdao: '青岛', xiamen: '厦门',
+    singapore: '新加坡',
+    tokyo: '东京', osaka: '大阪', nagoya: '名古屋', fukuoka: '福冈', sapporo: '札幌',
+    seoul: '首尔', busan: '釜山',
+    'los angeles': '洛杉矶', 'san jose': '圣何塞', 'san francisco': '旧金山',
+    seattle: '西雅图', 'new york': '纽约', chicago: '芝加哥', dallas: '达拉斯',
+    ashburn: '阿什本', miami: '迈阿密', atlanta: '亚特兰大', phoenix: '凤凰城', denver: '丹佛',
+    toronto: '多伦多', vancouver: '温哥华', montreal: '蒙特利尔',
+    london: '伦敦', manchester: '曼彻斯特', edinburgh: '爱丁堡',
+    frankfurt: '法兰克福', berlin: '柏林', munich: '慕尼黑',
+    paris: '巴黎', marseille: '马赛', amsterdam: '阿姆斯特丹', dublin: '都柏林',
+    stockholm: '斯德哥尔摩', oslo: '奥斯陆', helsinki: '赫尔辛基', copenhagen: '哥本哈根',
+    warsaw: '华沙', zurich: '苏黎世', geneva: '日内瓦', vienna: '维也纳',
+    milan: '米兰', rome: '罗马', madrid: '马德里', barcelona: '巴塞罗那',
+    lisbon: '里斯本', prague: '布拉格', budapest: '布达佩斯', bucharest: '布加勒斯特',
+    sofia: '索菲亚', athens: '雅典', moscow: '莫斯科', 'saint petersburg': '圣彼得堡',
+    kyiv: '基辅', kiev: '基辅', istanbul: '伊斯坦布尔', ankara: '安卡拉',
+    dubai: '迪拜', 'abu dhabi': '阿布扎比', riyadh: '利雅得', doha: '多哈',
+    muscat: '马斯喀特', 'kuwait city': '科威特城',
+    mumbai: '孟买', bangalore: '班加罗尔', bengaluru: '班加罗尔', 'new delhi': '新德里',
+    chennai: '金奈', jakarta: '雅加达', surabaya: '泗水', 'kuala lumpur': '吉隆坡',
+    bangkok: '曼谷', hanoi: '河内', 'ho chi minh city': '胡志明市', manila: '马尼拉',
+    sydney: '悉尼', melbourne: '墨尔本', brisbane: '布里斯班', perth: '珀斯',
+    auckland: '奥克兰', wellington: '惠灵顿',
+    'sao paulo': '圣保罗', 'são paulo': '圣保罗', 'rio de janeiro': '里约热内卢',
+    'buenos aires': '布宜诺斯艾利斯', santiago: '圣地亚哥', bogota: '波哥大', bogotá: '波哥大',
+    lima: '利马', 'mexico city': '墨西哥城', montevideo: '蒙得维的亚',
+    'panama city': '巴拿马城', johannesburg: '约翰内斯堡', 'cape town': '开普敦',
+    cairo: '开罗', lagos: '拉各斯', nairobi: '内罗毕', casablanca: '卡萨布兰卡',
+    almaty: '阿拉木图', tashkent: '塔什干', ulaanbaatar: '乌兰巴托',
+    karachi: '卡拉奇', dhaka: '达卡', colombo: '科伦坡', 'phnom penh': '金边',
+    yangon: '仰光', reykjavik: '雷克雅未克', luxembourg: '卢森堡', brussels: '布鲁塞尔',
+};
+
+export function findCityEn(name, cc) {
+    const key = String(name || '').toLowerCase().replace(/[\s\-_.·]+/g, ' ').trim();
+    const zh = CITY_EN[key];
+    if (!zh) return null;
+    const code = String(cc || '').toUpperCase();
+    if (code) {
+        const match = CITIES.find((c) => c.n === zh && c.c === code);
+        if (match) return match;
+    }
+    return findCity(zh);
+}
+
 /**
  * Resolve a host record to a globe position.
  * City wins over country (it is more precise), country is the fallback.

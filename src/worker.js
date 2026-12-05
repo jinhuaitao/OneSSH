@@ -1,6 +1,7 @@
 // WebSSH — Cloudflare Worker entry (API + WebSocket bridge + static shell)
 import { Terminal, pruneOldLogs } from './session.js';
 import { normalizeHost, isPublicHost } from './hostaddr.js';
+import { lookupHostGeo } from './geo.js';
 import { connect } from 'cloudflare:sockets';
 import * as auth from './auth.js';
 import { getJSON, putJSON, del, delAll, list, listLimited, getBytes, listJSON, putJSONAll } from './store.js';
@@ -465,6 +466,22 @@ async function handleApi(request, env, url) {
 
     const session = await auth.getSession(env, request);
     if (!session) return json({ error: 'unauthorized', message: '登录已过期，请重新登录' }, 401);
+
+    /* -------------------------------------------------- 主机地区识别 */
+
+    if (path === '/api/geo' && method === 'GET') {
+        const norm = normalizeHost(url.searchParams.get('host') || '');
+        if (!norm || !isPublicHost(norm)) {
+            return json({ error: 'bad_host', message: '主机地址不合法或为私网地址，无法识别地区' }, 400);
+        }
+        try {
+            return json(await lookupHostGeo(norm));
+        } catch (e) {
+            const detail = String((e && e.message) || 'geo_error');
+            const message = detail === 'dns_failed' ? '域名解析失败，请检查主机地址' : '暂时无法识别该地区，请手动填写国家与城市';
+            return json({ error: 'geo_failed', message, detail }, 502);
+        }
+    }
 
     /* -------------------------------------------------- bootstrap（启动聚合） */
 
@@ -961,6 +978,8 @@ async function handleApi(request, env, url) {
                     id: /^[a-zA-Z0-9]{1,24}$/.test(String(s.id || '')) ? String(s.id) : 's' + auth.randomHex(4),
                     name: String(s.name || '').slice(0, 60) || s.command.slice(0, 30),
                     command: String(s.command).slice(0, 2000),
+                    // 分组是可选字段：旧片段没有 group，读写都按「未分组」处理
+                    group: String(s.group == null ? '' : s.group).replace(/[\r\n\t]/g, ' ').trim().slice(0, 40),
                 }));
             await saveSnippets(env, clean);
             return json({ snippets: clean });

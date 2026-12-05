@@ -394,6 +394,54 @@ test('代码片段：保存、限制条数、过滤空命令', async () => {
     assert.equal(got.json.snippets.length, 2);
 });
 
+test('代码片段：分组字段持久化，旧片段按未分组处理', async () => {
+    const { env, cookie } = await setupApp();
+    const res = await call(env, '/api/snippets', {
+        method: 'POST',
+        cookie,
+        body: {
+            snippets: [
+                { id: 'a1', name: '磁盘', command: 'df -h', group: ' 运维\n ' },
+                { id: 'a2', name: '旧片段', command: 'uptime' },
+                { id: 'a3', name: '超长分组', command: 'id', group: 'x'.repeat(60) },
+            ],
+        },
+    });
+    assert.equal(res.status, 200, res.text);
+    assert.deepEqual(res.json.snippets.map((s) => s.group), ['运维', '', 'x'.repeat(40)]);
+
+    const got = await call(env, '/api/snippets', { cookie });
+    assert.deepEqual(got.json.snippets.map((s) => s.group), ['运维', '', 'x'.repeat(40)]);
+});
+
+/* ------------------------------------------------------------ 地区识别 */
+
+test('/api/geo：需登录、拒绝私网地址、返回国家与城市', async () => {
+    const { env, cookie } = await setupApp();
+    assert.equal((await call(env, '/api/geo?host=8.8.4.4')).status, 401);
+
+    const bad = await call(env, '/api/geo?host=10.0.0.1', { cookie });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.json.error, 'bad_host');
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+        assert.ok(String(url).startsWith('https://ipwho.is/'));
+        return new Response(
+            JSON.stringify({ success: true, ip: '8.8.4.4', country: 'United States', country_code: 'US', city: 'Mountain View' }),
+            { status: 200 }
+        );
+    };
+    try {
+        const res = await call(env, '/api/geo?host=8.8.4.4', { cookie });
+        assert.equal(res.status, 200, res.text);
+        assert.equal(res.json.country, 'US');
+        assert.equal(res.json.city, 'Mountain View');
+    } finally {
+        globalThis.fetch = realFetch;
+    }
+});
+
 /* --------------------------------------------------------------- 路径安全 */
 
 test('日志与已知主机：拒绝路径穿越与非法 key', async () => {

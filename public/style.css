@@ -1425,6 +1425,17 @@ textarea {
 }
 
 /* country picker */
+.geo-sync-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.geo-status {
+    font-size: 11px;
+    color: var(--ink-2);
+}
+
 .country-pick {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
