@@ -50,8 +50,43 @@ const KEYS = [
     { label: 'Del', send: '\x1b[3~' },
 ];
 
+// 键盘事件里的功能键 → 终端字节序列，供按键条上暂存的 Ctrl/Alt 组合使用
+const SPECIAL_KEYS = {
+    Tab: '\t',
+    Escape: '\x1b',
+    Enter: '\r',
+    Backspace: '\x7f',
+    Delete: '\x1b[3~',
+    ArrowUp: '\x1b[A',
+    ArrowDown: '\x1b[B',
+    ArrowLeft: '\x1b[D',
+    ArrowRight: '\x1b[C',
+    PageUp: '\x1b[5~',
+    PageDown: '\x1b[6~',
+    Home: '\x1b[H',
+    End: '\x1b[F',
+};
+
+/**
+ * 给一个键的字节序列套上按键条暂存的 Ctrl/Alt。
+ * 只处理本项目会产生的三种格式：单字符、ESC 单字符、CSI 序列（方向键/PgUp/…）。
+ * 组合键用后即松，避免后面的普通按键莫名带上修饰。
+ */
+export function applyModifiers(seq, ctrl, alt) {
+    const s = String(seq || '');
+    if (!ctrl && !alt) return s;
+    const m = 1 + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+    const csi = /^\x1b\[(\d*)([A-Za-z~])$/.exec(s);
+    if (csi) return '\x1b[' + (csi[1] ? csi[1] + ';' + m : '1;' + m) + csi[2];
+    if (s.length !== 1) return s;
+    const code = s.charCodeAt(0);
+    // Ctrl + 可打印字符 = 对应控制码（a→0x01，c→0x03）；已是控制码的不重复处理
+    const out = ctrl && code >= 0x20 && code <= 0x7e ? String.fromCharCode(code & 0x1f) : s;
+    return alt ? '\x1b' + out : out;
+}
+
 const SHORTCUTS = [
-    ['Ctrl + Shift + C', '复制选中内容'],
+    ['按键条 Ctrl / Alt', '点一下再点其他键（或敲键盘）发送组合键，用后自动松开'],
     ['Ctrl + Shift + V', '粘贴剪贴板'],
     ['右键', '粘贴剪贴板'],
     ['Ctrl + Shift + F', '全屏切换'],
@@ -1392,6 +1427,18 @@ export function createTerminalView(cfg) {
         renderTabs();
 
         term.onData((data) => sendInput(s, data));
+        // 按键条上暂存的 Ctrl/Alt 也要能作用于真实键盘：点 Ctrl 再敲 c = Ctrl+C。
+        // 键盘本身已经带修饰键的事件交给 xterm 原样处理，别和浏览器快捷键抢。
+        term.attachCustomKeyEventHandler((ev) => {
+            if (ev.type !== 'keydown' || (!state.ctrl && !state.alt)) return true;
+            if (ev.ctrlKey || ev.metaKey || ev.altKey) return true;
+            const seq = ev.key.length === 1 ? ev.key : SPECIAL_KEYS[ev.key];
+            if (!seq) return true;
+            sendInput(s, applyModifiers(seq, state.ctrl, state.alt));
+            clearMods();
+            ev.preventDefault();
+            return false;
+        });
         term.onResize(({ cols, rows }) => send(s, { t: 'resize', cols, rows }));
 
         // 滚动（翻历史、自动滚动、键盘弹出重排）会让屏幕坐标和内容错位：
@@ -1528,8 +1575,23 @@ export function createTerminalView(cfg) {
     /* ---------------------------------------------------------- key bar */
 
     function arrowSeq(final) {
-        const m = 1 + (state.alt ? 2 : 0) + (state.ctrl ? 4 : 0);
-        return m === 1 ? '\x1b[' + final : '\x1b[1;' + m + final;
+        return applyModifiers('\x1b[' + final, state.ctrl, state.alt);
+    }
+
+    function syncMods() {
+        const box = $('#keys');
+        if (!box) return;
+        for (const b of box.querySelectorAll('[data-mod]')) {
+            const on = Boolean(state[b.dataset.mod]);
+            b.classList.toggle('on', on);
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        }
+    }
+
+    function clearMods() {
+        state.ctrl = false;
+        state.alt = false;
+        syncMods();
     }
 
     function buildKeys() {
@@ -1540,20 +1602,32 @@ export function createTerminalView(cfg) {
             const btn = el('button', { class: 'key', type: 'button', text: k.label });
             if (k.mod) {
                 btn.dataset.mod = k.mod;
+                btn.title = '修饰键：点一下后再点其他键（或敲键盘），用后自动松开';
+                btn.setAttribute('aria-pressed', 'false');
                 btn.addEventListener('click', () => {
                     state[k.mod] = !state[k.mod];
-                    btn.classList.toggle('on', state[k.mod]);
+                    syncMods();
+                    if (state[k.mod]) toast((k.mod === 'ctrl' ? 'Ctrl' : 'Alt') + ' 已按下：再点一个键或敲键盘发送组合键');
+                    // 修饰键点完立刻把焦点还给终端，接下来敲键盘才会送到这里
+                    const s = active();
+                    if (s) s.term.focus();
                 });
             } else {
                 btn.addEventListener('click', () => {
                     const s = active();
-                    if (!s) return;
-                    sendInput(s, k.arrow ? arrowSeq(k.arrow) : k.send);
+                    if (!s) {
+                        toast('当前没有打开的会话', 'err');
+                        return;
+                    }
+                    const seq = k.arrow ? '\x1b[' + k.arrow : k.send;
+                    sendInput(s, applyModifiers(seq, state.ctrl, state.alt));
+                    clearMods();
                     s.term.focus();
                 });
             }
             box.appendChild(btn);
         }
+        syncMods();
     }
 
     /* ------------------------------------------------------------- bindings */

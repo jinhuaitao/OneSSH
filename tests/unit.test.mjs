@@ -6,6 +6,7 @@ import * as C from '../src/ssh/crypto.js';
 import { loadPrivateKey } from '../src/ssh/keys.js';
 import { normalizeHost, isPrivateIP, isPublicHost } from '../src/hostaddr.js';
 import { countryCodeOfCity } from '../public/js/geo.js';
+import { applyModifiers } from '../public/js/term.js';
 import * as auth from '../src/auth.js';
 import { makeEnv } from './helpers.mjs';
 
@@ -20,6 +21,29 @@ test('countryCodeOfCity：输入城市自动得到 ISO 国家码', () => {
         [' 法兰克福 ', 'DE'], ['东京 Tokyo', 'JP'], ['sydney', ''], ['火星', ''],
     ]) {
         assert.equal(countryCodeOfCity(city), cc, city);
+    }
+});
+
+/* ---------------------------------------------------------- 按键条修饰键 */
+
+test('applyModifiers：Ctrl/Alt 作用于字符、Tab/Esc 与 CSI 序列', () => {
+    const cases = [
+        ['c', false, false, 'c'],
+        ['c', true, false, '\x03'],
+        ['c', false, true, '\x1bc'],
+        ['c', true, true, '\x1b\x03'],
+        ['\x03', true, false, '\x03'],       // 已是控制码，不重复换算
+        ['\t', true, false, '\t'],
+        ['\t', false, true, '\x1b\t'],
+        ['\x1b', false, true, '\x1b\x1b'],
+        ['\x1b[A', true, false, '\x1b[1;5A'],
+        ['\x1b[D', false, true, '\x1b[1;3D'],
+        ['\x1b[A', true, true, '\x1b[1;7A'],
+        ['\x1b[3~', true, false, '\x1b[3;5~'],
+        ['\x1b[5~', false, true, '\x1b[5;3~'],
+    ];
+    for (const [seq, ctrl, alt, want] of cases) {
+        assert.equal(applyModifiers(seq, ctrl, alt), want, JSON.stringify([seq, ctrl, alt]));
     }
 });
 
