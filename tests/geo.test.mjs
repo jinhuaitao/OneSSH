@@ -63,3 +63,27 @@ test('地区识别：24 小时内重复查询命中缓存，不再打第三方�
     assert.deepEqual(a, b);
     assert.equal(calls, 1);
 });
+
+test('地区识别：保留地址给出明确错误码，不再笼统报 geo_failed', async () => {
+    const fetchStub = async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://ipwho.is/')) return jsonResponse({ success: false, message: 'Reserved range' });
+        if (u.startsWith('https://freeipapi.com/')) return jsonResponse({ countryCode: null });
+        throw new Error('unexpected url ' + u);
+    };
+    await assert.rejects(() => lookupHostGeo('192.0.2.10', fetchStub), /reserved_range/);
+});
+
+test('地区识别：主服务商失败时自动切换备用服务商', async () => {
+    const urls = [];
+    const fetchStub = async (url) => {
+        const u = String(url);
+        urls.push(u);
+        if (u.startsWith('https://ipwho.is/')) return jsonResponse({ success: false, message: 'Rate limit exceeded' });
+        return jsonResponse({ ipAddress: '11.11.11.11', countryCode: 'SG', countryName: 'Singapore', cityName: 'Singapore' });
+    };
+    const res = await lookupHostGeo('11.11.11.11', fetchStub);
+    assert.equal(res.country, 'SG');
+    assert.equal(res.city, 'Singapore');
+    assert.equal(urls.length, 2);
+});

@@ -442,6 +442,25 @@ test('/api/geo：需登录、拒绝私网地址、返回国家与城市', async 
     }
 });
 
+test('/api/geo：保留地址返回可操作提示而非笼统错误', async () => {
+    const { env, cookie } = await setupApp();
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+        if (String(url).startsWith('https://ipwho.is/')) {
+            return new Response(JSON.stringify({ success: false, message: 'Reserved range' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ countryCode: null }), { status: 200 });
+    };
+    try {
+        const res = await call(env, '/api/geo?host=192.0.2.20', { cookie });
+        assert.equal(res.status, 502);
+        assert.equal(res.json.detail, 'reserved_range');
+        assert.match(res.json.message, /保留/);
+    } finally {
+        globalThis.fetch = realFetch;
+    }
+});
+
 /* --------------------------------------------------------------- 路径安全 */
 
 test('日志与已知主机：拒绝路径穿越与非法 key', async () => {

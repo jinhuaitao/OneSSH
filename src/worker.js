@@ -478,7 +478,14 @@ async function handleApi(request, env, url) {
             return json(await lookupHostGeo(norm));
         } catch (e) {
             const detail = String((e && e.message) || 'geo_error');
-            const message = detail === 'dns_failed' ? '域名解析失败，请检查主机地址' : '暂时无法识别该地区，请手动填写国家与城市';
+            const messages = {
+                dns_failed: '域名解析失败，请检查主机地址',
+                reserved_range: '这是保留 / 测试地址（如 192.0.2.x、203.0.113.x），归属地服务无法识别，请填写真实公网 IP 或手动填写地区',
+                not_found: '归属地数据库暂无该地址的信息，请手动填写国家与城市',
+                rate_limited: '归属地服务暂时限流，请稍后重试或手动填写',
+                geo_empty: '归属地服务返回的信息不完整，请手动填写国家与城市',
+            };
+            const message = messages[detail] || '暂时无法识别该地区，请手动填写国家与城市';
             return json({ error: 'geo_failed', message, detail }, 502);
         }
     }
