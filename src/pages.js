@@ -205,7 +205,6 @@ export function renderShell() {
           ${icon('search', 15)}
           <input id="host-search" type="text" name="host-search" readonly placeholder="搜索名称 / 地址 / 备注" title="可按名称、地址、用户名、分组、城市、备注搜索" autocomplete="host-search-off" enterkeyhint="search" autocapitalize="off" spellcheck="false" aria-label="搜索主机">
         </label>
-        <button class="btn" id="btn-sync-geo" title="根据主机地址重新识别所有主机的国家与城市">${icon('refresh', 15)} 同步地区</button>
         <button class="btn primary" id="btn-add-host">${icon('plus', 15)} 添加主机</button>
       </div>
     </header>

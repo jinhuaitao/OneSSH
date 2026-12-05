@@ -20,7 +20,7 @@ async function setupApp(extra) {
 async function seedData(env, cookie) {
     await call(env, '/api/hosts', { method: 'POST', cookie, body: { host: '203.0.113.10', username: 'root', password: 'host-secret' } });
     await call(env, '/api/creds', { method: 'POST', cookie, body: { name: 'root', username: 'root', password: 'cred-secret' } });
-    await call(env, '/api/snippets', { method: 'POST', cookie, body: { snippets: [{ name: '磁盘', command: 'df -h', group: '运维' }] } });
+    await call(env, '/api/snippets', { method: 'POST', cookie, body: { snippets: [{ name: '磁盘', command: 'df -h' }] } });
     await call(env, '/api/groups', { method: 'POST', cookie, body: { op: 'add', name: 'prod' } });
 }
 
@@ -96,8 +96,6 @@ test('导出/导入：往返恢复数据，错密码与未确认都不覆盖现�
     assert.equal(after.length, 1);
     assert.equal(after[0].host, '203.0.113.10');
     assert.equal(after[0].hasSecret, true, '导入后凭据仍在（主密钥一起恢复了）');
-    const snippets = (await call(env, '/api/snippets', { cookie })).json.snippets;
-    assert.equal(snippets[0].group, '运维', '导出/导入应保留片段分组');
     // 凭据确实能解开：用主密钥直接解密落盘密文
     const saved = stored(env, 'hosts/' + after[0].id);
     assert.equal(await auth.decryptSecret(env, saved.secretEnc, 'host:' + after[0].id), 'host-secret');

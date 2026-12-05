@@ -124,11 +124,6 @@ export function isPrivateIP(input) {
     return isPrivateV6(parsed.parts);
 }
 
-/** 供 geo 查询区分「字面 IP」与「域名」：域名需要先做 DNS 解析。 */
-export function isLiteralIP(input) {
-    return Boolean(parseLiteralIp(input));
-}
-
 /**
  * 该地址是否允许作为 SSH 目标。域名一律放行（解析后的地址 Workers 的
  * connect() 还会再拦一次私网，见 README「DNS 重绑定」说明）；字面
