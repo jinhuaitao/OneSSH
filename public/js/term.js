@@ -88,7 +88,6 @@ export function applyModifiers(seq, ctrl, alt) {
 const SHORTCUTS = [
     ['按键条 Ctrl / Alt', '点一下再点其他键（或敲键盘）发送组合键，用后自动松开'],
     ['Ctrl + Shift + V', '粘贴剪贴板'],
-    ['右键', '选中文字（同移动端长按），可复制 / 全选'],
     ['Ctrl + Shift + F', '全屏切换'],
     ['Ctrl + Shift + R', '重新连接当前会话'],
     ['Alt + 数字', '切换到第 N 个标签'],
@@ -716,7 +715,7 @@ export function createTerminalView(cfg) {
         renderSel(sel);
     }
 
-    function endTouchSelection(sel, keepFocus) {
+    function endTouchSelection(sel) {
         if (sel.timer) clearTimeout(sel.timer);
         sel.timer = null;
         stopAutoScroll();
@@ -730,12 +729,9 @@ export function createTerminalView(cfg) {
         // 行列一重排，之前算好的坐标就作废了。
         const text = selText(sel);
         keepSelUntil = Date.now() + 260;
-        // 桌面端右键没有软键盘要收，留着焦点才能接着敲命令
-        if (!keepFocus) {
-            try {
-                sel.s.term.blur();
-            } catch (_) {}
-        }
+        try {
+            sel.s.term.blur();
+        } catch (_) {}
         if (text) {
             showSelBar(sel.x, sel.y);
             // 键盘收起后视口变大，高亮按新几何再画一次
@@ -810,14 +806,16 @@ export function createTerminalView(cfg) {
         // 任何监听都早，它 cancel(e) / stopPropagation 也掐不到我们。
         const DOC = { capture: true, passive: false };
 
-        // 终端内一律不弹浏览器菜单：移动端长按和桌面右键都走自己的选区逻辑，
-        // 尤其别让右键落到 pane 上的「粘贴剪贴板」处理器。
+        // 桌面右键交还浏览器：菜单照常弹，既不粘贴也不进入我们的选区。
+        // 只拦触屏长按派发的 contextmenu（否则会在长按选词时弹出浏览器菜单）。
         document.addEventListener(
             'contextmenu',
             (ev) => {
                 if (!hitSession(ev)) return;
-                ev.preventDefault();
-                ev.stopPropagation();
+                if (Date.now() < suppressUntil || Date.now() - lastTouchAt < 1500) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                }
             },
             DOC
         );
@@ -833,82 +831,6 @@ export function createTerminalView(cfg) {
         };
         document.addEventListener('mousedown', blockMouse, true);
         document.addEventListener('mouseup', blockMouse, true);
-
-        // 桌面右键 = 移动端的长按：按下即进入选区，拖动可调整范围，松开弹出
-        // 「复制 / 全选 / 取消」浮动条。绝不读剪贴板、绝不粘贴。
-        let rightSel = null;
-        document.addEventListener(
-            'mousedown',
-            (ev) => {
-                if (ev.button !== 2) return;
-                const s = hitSession(ev);
-                if (!s) return;
-                ev.preventDefault();
-                ev.stopPropagation();
-                clearTouchSelection();
-                const sel = {
-                    s,
-                    id: -2,
-                    x0: ev.clientX,
-                    y0: ev.clientY,
-                    x: ev.clientX,
-                    y: ev.clientY,
-                    t0: Date.now(),
-                    anchor: null,
-                    focus: null,
-                    active: false,
-                    all: false,
-                    mode: 'select',
-                    timer: null,
-                };
-                touchSel = sel;
-                rightSel = { sel, x0: ev.clientX, y0: ev.clientY, moved: false };
-                suppressMouseUntil = Date.now() + 10000;
-            },
-            DOC
-        );
-        document.addEventListener(
-            'mousemove',
-            (ev) => {
-                if (!rightSel || touchSel !== rightSel.sel) return;
-                if (!rightSel.moved && Math.abs(ev.clientX - rightSel.x0) + Math.abs(ev.clientY - rightSel.y0) < 4) return;
-                rightSel.moved = true;
-                if (!rightSel.sel.active) beginTouchSelection(rightSel.sel, true);
-                rightSel.sel.x = ev.clientX;
-                rightSel.sel.y = ev.clientY;
-                updateTouchSelection(rightSel.sel, ev.clientX, ev.clientY);
-                ev.preventDefault();
-                ev.stopPropagation();
-            },
-            DOC
-        );
-        document.addEventListener(
-            'mouseup',
-            (ev) => {
-                if (!rightSel || ev.button !== 2) return;
-                const sel = rightSel.sel;
-                rightSel = null;
-                if (touchSel !== sel) return;
-                ev.preventDefault();
-                ev.stopPropagation();
-                // 没有拖动就是「点一下右键」：按词选中，和移动端长按的默认行为一致
-                if (!sel.active) beginTouchSelection(sel, true);
-                endTouchSelection(sel, true);
-                // 右键结束后别再挡左键：桌面端还要用左键正常选择和聚焦
-                suppressMouseUntil = Date.now() + 200;
-            },
-            DOC
-        );
-        // 左键重新点终端时收掉上一轮右键选区，免得浮动条和高亮一直挂着
-        document.addEventListener(
-            'mousedown',
-            (ev) => {
-                if (ev.button !== 0 || !touchSel) return;
-                if (selBar && ev.target && selBar.contains(ev.target)) return;
-                if (pointInPane(ev.clientX, ev.clientY)) clearTouchSelection();
-            },
-            DOC
-        );
 
         document.addEventListener(
             'touchstart',

@@ -128,6 +128,16 @@ async function main() {
 
     results.listJSON_hosts = await runScenario('listJSON_hosts', () => listJSON(env, 'hosts/'));
 
+    // 分组新增：改动前写完会再 listJSON(hosts/) 一遍构造响应（100 台主机 = 十几次 R2 往返）
+    results.groups_add = await runScenario('groups_add', async () => {
+        const r = await call(env, '/api/groups', {
+            method: 'POST',
+            cookie,
+            body: { op: 'add', name: 'bench-group-' + Math.random().toString(36).slice(2, 8) },
+        });
+        if (r.status !== 200) throw new Error('/api/groups -> ' + r.status + ' ' + r.text);
+    });
+
     results.startup_sequential = await runScenario('startup_sequential', async () => {
         for (const p of ['/api/hosts', '/api/groups', '/api/keys', '/api/creds', '/api/snippets', '/api/known', '/api/state']) {
             const r = await call(env, p, { cookie });

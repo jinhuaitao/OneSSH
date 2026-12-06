@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import worker from '../src/worker.js';
 import { MemoryBucket, makeEnv, call, cookieFrom, ADMIN, SETUP_TOKEN } from './helpers.mjs';
-import { putJSON, putJSONAll, list, listLimited } from '../src/store.js';
+import { putJSON, putJSONAll, list, listLimited, listJSON } from '../src/store.js';
 import { encryptSecret, decryptSecret, invalidateMasterKeyCache, cachedMasterKeyFingerprint } from '../src/auth.js';
 
 const PW = ADMIN.password;
@@ -177,6 +177,22 @@ test('主密钥缓存：轮换后显式失效，旧密文解不开、新密钥�
 });
 
 /* ------------------------------------------------------------ listLimited */
+
+test('listJSON：跨多批时保持顺序、跳过空记录', async () => {
+    const { env } = await setupApp();
+    const pairs = Array.from({ length: 130 }, (_, i) => ({
+        key: `bulk/${String(i).padStart(3, '0')}`,
+        rec: { n: i },
+    }));
+    await putJSONAll(env, pairs);
+    // 让一批里既有正常对象也有空对象，验证顺序不错位
+    await putJSON(env, 'bulk/005', null);
+    const got = await listJSON(env, 'bulk/', 24);
+    assert.equal(got.length, 129);
+    assert.deepEqual(got.map((p) => p.key), pairs.filter((p) => p.key !== 'bulk/005').map((p) => p.key));
+    assert.deepEqual(got.map((p) => p.rec.n), pairs.filter((p) => p.key !== 'bulk/005').map((p) => p.rec.n));
+    assert.equal((await listJSON(env, 'bulk/', 24)).length, 129, '重复调用结果稳定');
+});
 
 test('listLimited：只取到上限就停，不全扫', async () => {
     const env = makeEnv({ __worker: worker });

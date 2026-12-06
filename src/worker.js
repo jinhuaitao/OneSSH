@@ -723,7 +723,9 @@ async function handleApi(request, env, url) {
                 }
                 stored.push(name);
                 await saveGroups(env, stored);
-                return json({ groups: await listGroups(env), updated: 0 });
+                // groups 已经是 stored + 主机上的分组的并集，直接加进去就是写入后的结果，
+                // 不必再 listJSON(hosts/) 一遍（100 台主机时那是一次几百毫秒的全扫）
+                return json({ groups: groups.includes(name) ? groups : groups.concat(name), updated: 0 });
             }
             if (op === 'rename') {
                 const from = String(body.from || '').trim();
@@ -734,14 +736,18 @@ async function handleApi(request, env, url) {
                 if (!next.includes(to)) next.push(to);
                 await saveGroups(env, next);
                 const updated = await retagHosts(env, from, to);
-                return json({ groups: await listGroups(env), updated });
+                const renamed = [];
+                for (const g of groups.map((g) => (g === from ? to : g))) {
+                    if (!renamed.includes(g)) renamed.push(g);
+                }
+                return json({ groups: renamed, updated });
             }
             if (op === 'remove') {
                 const name = String(body.name || '').trim();
                 if (!groups.includes(name)) return json({ error: 'not_found', message: '分组不存在' }, 404);
                 await saveGroups(env, stored.filter((g) => g !== name));
                 const moved = await retagHosts(env, name, '');
-                return json({ groups: await listGroups(env), moved });
+                return json({ groups: groups.filter((g) => g !== name), moved });
             }
             return json({ error: 'bad_op', message: '未知操作' }, 400);
         }
