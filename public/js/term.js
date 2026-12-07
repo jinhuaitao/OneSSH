@@ -1,7 +1,7 @@
 /* Terminal view: tabs, panes, websocket sessions, live host metrics, key bar. */
 
 import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText } from './ui.js';
-import { shouldBlockPullToRefresh, wordRange, joinLines } from './touch-select.js';
+import { shouldBlockPullToRefresh, wordRange, joinLines, selectionRows } from './touch-select.js';
 
 const THEME = {
     background: '#070910',
@@ -395,6 +395,7 @@ export function createTerminalView(cfg) {
             'touchmove',
             (ev) => {
                 if (y0 == null || !ev.touches.length) return;
+                if (pressDragging) return; // 正在拖动选区，别把它当下拉刷新
                 const t = ev.touches[0];
                 const s = active();
                 if (!s || !s.pane) return;
@@ -424,6 +425,8 @@ export function createTerminalView(cfg) {
     let pressSession = null;
     let pressOutside = null;
     let pressKey = null;
+    let pressSel = null;      // { s, anchor:{row,col}, focus:{row,col} }，row 是绝对缓冲区行
+    let pressDragging = false;
 
     function hidePressMenu(clearSelection) {
         if (pressOutside) {
@@ -434,6 +437,8 @@ export function createTerminalView(cfg) {
         if (pressKey) document.removeEventListener('keydown', pressKey, true);
         pressOutside = null;
         pressKey = null;
+        pressSel = null;
+        pressDragging = false;
         if (pressMenu) pressMenu.remove();
         pressMenu = null;
         if (clearSelection && pressSession) {
@@ -456,11 +461,63 @@ export function createTerminalView(cfg) {
         const line = buf.getLine(buf.viewportY + vrow);
         const text = line ? line.translateToString(true) : '';
         const wr = wordRange(text, col);
+        const row = buf.viewportY + vrow;
         if (wr && wr.to > wr.from) {
-            return { text: text.slice(wr.from, wr.to + 1), from: wr.from, to: wr.to, vrow };
+            return { text: text.slice(wr.from, wr.to + 1), from: wr.from, to: wr.to, vrow, row };
         }
         const trimmed = text.trimEnd();
-        return trimmed ? { text: trimmed, from: 0, to: trimmed.length - 1, vrow } : null;
+        return trimmed ? { text: trimmed, from: 0, to: trimmed.length - 1, vrow, row } : null;
+    }
+
+    function cellAtPoint(s, x, y) {
+        const screen = s.term.element && s.term.element.querySelector('.xterm-screen');
+        if (!screen) return null;
+        const r = screen.getBoundingClientRect();
+        const cols = s.term.cols || 1;
+        const rows = s.term.rows || 1;
+        const col = Math.max(0, Math.min(cols - 1, Math.floor((x - r.left) / (r.width / cols))));
+        const vrow = Math.max(0, Math.min(rows - 1, Math.floor((y - r.top) / (r.height / rows))));
+        return { row: s.term.buffer.active.viewportY + vrow, vrow, col };
+    }
+
+    // 绝对行选区 → 可复制文本（支持跨行、跨软换行）
+    function pressSelText() {
+        const sel = pressSel;
+        if (!sel) return '';
+        const a = sel.anchor;
+        const z = sel.focus;
+        const start = a.row < z.row || (a.row === z.row && a.col <= z.col) ? a : z;
+        const end = start === a ? z : a;
+        const buf = sel.s.term.buffer.active;
+        const parts = [];
+        for (const sp of selectionRows(sel.s.term.cols, start, end)) {
+            const line = buf.getLine(sp.row);
+            parts.push({ text: line ? line.translateToString(true, sp.from, sp.to + 1) : '', wrapped: !!(line && line.isWrapped) });
+        }
+        return joinLines(parts);
+    }
+
+    function applyPressSelection(s) {
+        if (!pressSel || pressSel.s !== s) return;
+        const a = pressSel.anchor;
+        const z = pressSel.focus;
+        const start = a.row < z.row || (a.row === z.row && a.col <= z.col) ? a : z;
+        const end = start === a ? z : a;
+        const base = s.term.buffer.active.viewportY;
+        const rows = s.term.rows || 1;
+        const clampRow = (r) => Math.max(0, Math.min(rows - 1, r - base));
+        try {
+            s.term.select(start.col, clampRow(start.row), end.col, clampRow(end.row));
+        } catch (_) {}
+    }
+
+    // 长按激活后拖动：只移动 focus，anchor 保持按下时的位置
+    function updatePressSelection(s, x, y) {
+        if (!pressSel || pressSel.s !== s) return;
+        const c = cellAtPoint(s, x, y);
+        if (!c) return;
+        pressSel.focus = { row: c.row, col: c.col };
+        applyPressSelection(s);
     }
 
     function allBufferText(s) {
@@ -478,9 +535,8 @@ export function createTerminalView(cfg) {
         const picked = pickAt(s, x, y);
         pressSession = s;
         if (picked) {
-            try {
-                s.term.select(picked.from, picked.vrow, picked.to, picked.vrow);
-            } catch (_) {}
+            pressSel = { s, anchor: { row: picked.row, col: picked.from }, focus: { row: picked.row, col: picked.to } };
+            applyPressSelection(s);
         }
         const copy = async (text, msg) => {
             hidePressMenu(true);
@@ -498,7 +554,7 @@ export function createTerminalView(cfg) {
         const mk = (label, fn, primary) =>
             el('button', { type: 'button', class: primary ? 'primary' : '', text: label, onclick: (ev) => { ev.stopPropagation(); fn(); } });
         pressMenu = el('div', { class: 'sel-bar on press-menu', role: 'menu' }, [
-            mk('复制', () => copy((window.getSelection() || {}).toString() || (picked && picked.text) || '', '已复制'), true),
+            mk('复制', () => copy(pressSelText() || (window.getSelection() || {}).toString() || (picked && picked.text) || '', '已复制'), true),
             mk('全选', () => copy(allBufferText(s), '已复制全部输出'), false),
             mk('粘贴', async () => {
                 hidePressMenu(true);
@@ -561,6 +617,9 @@ export function createTerminalView(cfg) {
                     if (press !== p) return;
                     const s = active();
                     if (!s) return;
+                    p.active = true;
+                    p.s = s;
+                    pressDragging = true;
                     suppressUntil = Date.now() + 1200;
                     showPressMenu(s, p.x, p.y);
                 }, 420);
@@ -573,15 +632,22 @@ export function createTerminalView(cfg) {
                 if (!press) return;
                 const t = Array.from(ev.touches).find((p) => p.identifier === press.id);
                 if (!t) return;
+                if (press.active) {
+                    // 选区已激活：跟着手指扩/缩范围，别让页面滚走
+                    updatePressSelection(press.s, t.clientX, t.clientY);
+                    if (ev.cancelable) ev.preventDefault();
+                    return;
+                }
                 if (Math.abs(t.clientX - press.x) + Math.abs(t.clientY - press.y) > 10) {
                     clearTimeout(press.timer);
                     press = null;
                 }
             },
-            { capture: true, passive: true }
+            { capture: true, passive: false }
         );
         const end = () => {
             if (press) clearTimeout(press.timer);
+            pressDragging = false;
             press = null;
         };
         document.addEventListener('touchend', end, { capture: true, passive: true });
