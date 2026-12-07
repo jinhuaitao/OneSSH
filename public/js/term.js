@@ -415,6 +415,69 @@ export function createTerminalView(cfg) {
         view.addEventListener('touchcancel', end, { passive: true, capture: true });
     }
 
+    /* --------------------------------------------- native long-press menu */
+
+    // xterm 在 mousedown 上无条件 preventDefault()（为了保住 textarea 焦点），
+    // 触屏长按结束后浏览器合成的那次 mousedown 也会走它 —— 系统「选择 / 拷贝」
+    // 菜单因此弹不出来。这里只把长按后的那一次合成 mousedown 挡在 xterm 之外，
+    // 普通轻点照旧交给 xterm 聚焦、弹软键盘。
+    function bindNativeLongPress() {
+        const view = $('#view-term');
+        if (!view) return;
+        let press = null;
+        let suppressUntil = 0;
+        const inPane = (x, y) => {
+            const s = active();
+            if (!s || !s.pane || view.hidden) return false;
+            const r = s.pane.getBoundingClientRect();
+            return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        };
+        document.addEventListener(
+            'touchstart',
+            (ev) => {
+                if (ev.touches.length !== 1) return;
+                const t = ev.touches[0];
+                if (!inPane(t.clientX, t.clientY)) return;
+                press = { id: t.identifier, x: t.clientX, y: t.clientY, timer: 0 };
+                const p = press;
+                p.timer = setTimeout(() => {
+                    if (press === p) suppressUntil = Date.now() + 1200;
+                }, 420);
+            },
+            { capture: true, passive: true }
+        );
+        document.addEventListener(
+            'touchmove',
+            (ev) => {
+                if (!press) return;
+                const t = Array.from(ev.touches).find((p) => p.identifier === press.id);
+                if (!t) return;
+                if (Math.abs(t.clientX - press.x) + Math.abs(t.clientY - press.y) > 10) {
+                    clearTimeout(press.timer);
+                    press = null;
+                }
+            },
+            { capture: true, passive: true }
+        );
+        const end = () => {
+            if (press) clearTimeout(press.timer);
+            press = null;
+        };
+        document.addEventListener('touchend', end, { capture: true, passive: true });
+        document.addEventListener('touchcancel', end, { capture: true, passive: true });
+        document.addEventListener(
+            'mousedown',
+            (ev) => {
+                if (Date.now() >= suppressUntil) return;
+                if (ev.sourceCapabilities && ev.sourceCapabilities.firesTouchEvents === false) return;
+                if (!inPane(ev.clientX, ev.clientY)) return;
+                ev.stopImmediatePropagation();
+                suppressUntil = 0;
+            },
+            { capture: true, passive: true }
+        );
+    }
+
     /* ------------------------------------------------------------ session */
 
     function wsUrl(opts) {
@@ -945,9 +1008,10 @@ export function createTerminalView(cfg) {
         buildKeys();
         renderTabs();
         renderHostbar();
-        // 只绑一次，挂在 #view-term 捕获阶段，覆盖所有会话的 pane
-        // 防止上下翻历史时带出浏览器的下拉刷新
+        // 只绑一次，挂在 document 捕获阶段，覆盖所有会话的 pane：
+        // 防止下拉刷新，并让触屏长按能弹浏览器原生菜单
         bindOverscrollGuard();
+        bindNativeLongPress();
 
         const on = (sel, ev, fn) => {
             const node = $(sel);
