@@ -309,27 +309,26 @@
     inset: 0;
     display: none;
     padding: 8px 4px 0 12px;
-    /* 长按交给自定义选区，别让 iOS 弹出系统「选择 / 拷贝」菜单 */
-    -webkit-touch-callout: none;
-    -webkit-user-select: none;
-    user-select: none;
+    /* 长按 / 右键的选择与复制交给浏览器原生菜单 */
+    -webkit-touch-callout: auto;
+    -webkit-user-select: text;
+    user-select: text;
 }
-/* -webkit-touch-callout 不是继承属性：canvas 与 xterm 的 helper textarea
-   必须单独压住，否则按在「字上」时系统会接管手势并 cancel 掉整段触摸序列。 */
+/* -webkit-touch-callout 不继承：xterm 自带的 user-select:none 也要在这里覆盖，
+   否则 iOS 长按不会弹系统「选择 / 拷贝」菜单。 */
 .pane * {
-    -webkit-touch-callout: none;
-    -webkit-user-select: none;
-    user-select: none;
+    -webkit-touch-callout: auto;
+    -webkit-user-select: text;
+    user-select: text;
 }
-/* 触摸手势全部由 term.js 接管（长按选词、按字拖字、命中边缘自动翻历史都在里面）：
-   只要放行某个方向，浏览器就会抢先启动滚动手势，把后续 touch 序列（尤其是 touchend）
-   吃掉 —— 表现就是「拖到边缘后松手，选区卡住不弹复制条」。 */
+/* 放行浏览器原生滚动与长按手势；下拉刷新仍由 overscroll-behavior 和
+   term.js 里的 overscroll guard 兜底。 */
 .pane,
 .pane .xterm,
 .pane .xterm-viewport,
 .pane .xterm-screen,
 .pane .xterm-rows {
-    touch-action: none;
+    touch-action: auto;
 }
 .pane.on {
     display: block;
