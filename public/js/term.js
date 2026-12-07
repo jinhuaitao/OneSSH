@@ -1,7 +1,7 @@
 /* Terminal view: tabs, panes, websocket sessions, live host metrics, key bar. */
 
 import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText } from './ui.js';
-import { shouldBlockPullToRefresh } from './touch-select.js';
+import { LONG_PRESS_MS, LONG_PRESS_JITTER, MOVE_TOLERANCE, gestureIntent, shouldBlockPullToRefresh, isTapLike, cellAt, selectionRows, clipRows, wordRange, joinLines } from './touch-select.js';
 
 const THEME = {
     background: '#070910',
@@ -92,7 +92,7 @@ const SHORTCUTS = [
     ['Ctrl + Shift + R', '重新连接当前会话'],
     ['Alt + 数字', '切换到第 N 个标签'],
     ['Ctrl + Shift + W', '关闭当前会话'],
-    ['触屏长按', '浏览器原生菜单（复制 / 选择）'],
+    ['触屏长按 + 拖动', '选择文本并复制'],
 ];
 
 export function createTerminalView(cfg) {
@@ -375,6 +375,652 @@ export function createTerminalView(cfg) {
         ui.rtt.innerHTML = s.rtt == null ? '<span class="dim">—</span>' : s.rtt + ' ms';
     }
 
+    /* ------------------------------------------------- touch selection */
+
+    // xterm 自己的选区在触屏上不可靠（长按、合成鼠标事件都会让它清掉/被抢走），
+    // 所以这里完全不依赖它：
+    //   · 高亮自己画（.tsel-layer 里的 .tsel-row）
+    //   · 文字自己从 buffer 取（translateToString(trim, fromCol, endCol)）
+    // 选区两端存的是**绝对缓冲区行**，滚动（包括自动滚动）后仍然对齐内容。
+    let touchSel = null;        // { s, id, x0, y0, x, y, t0, anchor, focus, active, all, mode, timer }
+    let suppressUntil = 0;      // 长按期间抑制 contextmenu（移动端长按会派发它）
+    let suppressMouseUntil = 0; // 抑制浏览器合成的鼠标事件，免得 xterm 重开鼠标选择
+    let lastTouchAt = 0;        // 兜底：系统 contextmenu 可能早于长按阈值派发
+    let selBar = null;          // 「复制 / 全选 / 取消」浮动条，挂在 .term-body 上
+    let autoScroll = null;      // 拖到边缘自动翻历史 { step, last, raf }
+    let lastTap = null;         // { x, y, t } 双击选词用
+    let keepSelUntil = 0;       // 我们自己收/弹键盘导致的重排窗口，期间不要清掉选区
+    let flick = null;           // 松手后的惯性滚动 { raf }
+
+    const EDGE = 28;            // 距上下边缘多少像素开始自动滚动
+    const AUTO_MS = 55;         // 自动滚动每多少毫秒翻一行
+    const MAX_SEL_LINES = 5000; // 单次最多拼多少行，防手滑选中整个 8000 行缓冲
+
+    function bufOf(s) {
+        return s && s.term && s.term.buffer ? s.term.buffer.active : null;
+    }
+
+    function viewportY(s) {
+        const b = bufOf(s);
+        return b ? b.viewportY : 0;
+    }
+
+    function ensureSelLayer(s) {
+        if (s.selLayer && s.selLayer.parentNode === s.pane) return s.selLayer;
+        const layer = el('div', { class: 'tsel-layer' });
+        s.pane.appendChild(layer);
+        s.selLayer = layer;
+        return layer;
+    }
+
+    function screenRect(s) {
+        const node = s.term.element && s.term.element.querySelector('.xterm-screen');
+        return (node || s.pane).getBoundingClientRect();
+    }
+
+    function cellSize(s) {
+        const rect = screenRect(s);
+        const cols = s.term.cols || 0;
+        const rows = s.term.rows || 0;
+        const w = cols > 0 ? rect.width / cols : 0;
+        const h = rows > 0 ? rect.height / rows : 0;
+        return w > 0 && h > 0 ? { w, h, rect } : null;
+    }
+
+    // 触点 → 绝对缓冲区坐标。选区的两个端点都用绝对行，滚一下不会跑位。
+    function absCell(s, x, y) {
+        const c = cellAt(screenRect(s), s.term.cols, s.term.rows, x, y);
+        return { row: viewportY(s) + c.row, col: c.col };
+    }
+
+    function visibleBand(s) {
+        const y = viewportY(s);
+        return { first: y, last: y + (s.term.rows || 0) - 1 };
+    }
+
+    function buzz() {
+        try {
+            if (navigator.vibrate) navigator.vibrate(8);
+        } catch (_) {}
+    }
+
+    function ensureSelBar() {
+        if (selBar) return selBar;
+        const body = $('.term-body');
+        if (!body) return null;
+        const mk = (label, cls, fn) => {
+            const b = el('button', { type: 'button', class: cls || '', text: label });
+            b.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                fn();
+            });
+            return b;
+        };
+        selBar = el('div', { class: 'sel-bar', role: 'toolbar', 'aria-label': '选区操作' }, [
+            mk('复制', 'primary', copySelection),
+            mk('全选', '', selectAllText),
+            mk('取消', '', clearTouchSelection),
+        ]);
+        body.appendChild(selBar);
+        return selBar;
+    }
+
+    function showSelBar(clientX, clientY) {
+        const bar = ensureSelBar();
+        const body = $('.term-body');
+        if (!bar || !body) return;
+        const box = body.getBoundingClientRect();
+        bar.classList.add('on');
+        const w = bar.offsetWidth || 210;
+        const h = bar.offsetHeight || 40;
+        const left = Math.max(8, Math.min(box.width - w - 8, clientX - box.left - w / 2));
+        const top = Math.max(8, Math.min(box.height - h - 8, clientY - box.top - h - 14));
+        bar.style.left = left + 'px';
+        bar.style.top = top + 'px';
+    }
+
+    function hideSelBar() {
+        if (selBar) selBar.classList.remove('on');
+    }
+
+    // 自己画高亮：一行一个矩形，坐标换算成相对 .pane 的像素；
+    // 只画视口内的行，跨几千行的选区也不会生成一堆 DOM。
+    function renderSel(sel) {
+        const s = sel && sel.s;
+        if (!s || !s.term) return;
+        const layer = ensureSelLayer(s);
+        layer.textContent = '';
+        const size = cellSize(s);
+        if (!size) return;
+        const b = bufOf(s);
+        const band = visibleBand(s);
+        let a;
+        let z;
+        if (sel.all) {
+            a = { row: band.first, col: 0 };
+            z = { row: Math.min(band.last, (b ? b.length : 1) - 1), col: (s.term.cols || 1) - 1 };
+        } else {
+            a = sel.anchor;
+            z = sel.focus;
+        }
+        if (!a || !z) return;
+        const box = s.pane.getBoundingClientRect();
+        const ox = size.rect.left - box.left;
+        const oy = size.rect.top - box.top;
+        const frag = document.createDocumentFragment();
+        for (const sp of clipRows(selectionRows(s.term.cols, a, z), band.first, band.last)) {
+            const d = el('div', { class: 'tsel-row' });
+            d.style.left = ox + sp.from * size.w + 'px';
+            d.style.top = oy + (sp.row - band.first) * size.h + 'px';
+            d.style.width = (sp.to - sp.from + 1) * size.w + 'px';
+            d.style.height = size.h + 'px';
+            frag.appendChild(d);
+        }
+        layer.appendChild(frag);
+    }
+
+    // 整个缓冲区（含回滚历史）的文字，全选复制用
+    function bufferText(s) {
+        const b = bufOf(s);
+        if (!b) return '';
+        const parts = [];
+        for (let i = 0; i < b.length; i++) {
+            const line = b.getLine(i);
+            if (!line) continue;
+            parts.push({ text: line.translateToString(true), wrapped: !!line.isWrapped });
+        }
+        // 末尾的空白行没必要带给用户
+        return joinLines(parts).replace(/[\s\u00a0]+$/, '');
+    }
+
+    // 自己取文字：直接按绝对行读缓冲区，和画出来的高亮严格一致
+    function selText(sel) {
+        const s = sel && sel.s;
+        if (!s) return '';
+        if (sel.all) return bufferText(s);
+        const b = bufOf(s);
+        if (!b || !sel.anchor || !sel.focus) return '';
+        const parts = [];
+        const spans = selectionRows(s.term.cols, sel.anchor, sel.focus);
+        for (let i = 0; i < spans.length && i < MAX_SEL_LINES; i++) {
+            const sp = spans[i];
+            const line = b.getLine(sp.row);
+            const text = line ? line.translateToString(true, sp.from, sp.to + 1) : '';
+            parts.push({ text, wrapped: !!(line && line.isWrapped) });
+        }
+        return joinLines(parts);
+    }
+
+    // 某一行某个列所在的词，长按 / 双击都用它
+    function wordAt(s, cell) {
+        const b = bufOf(s);
+        if (!b || !cell) return null;
+        const line = b.getLine(cell.row);
+        if (!line) return null;
+        const text = line.translateToString(true);
+        const wr = wordRange(text, cell.col);
+        if (wr && wr.to > wr.from) return { from: { row: cell.row, col: wr.from }, to: { row: cell.row, col: wr.to } };
+        // 落在行尾空白（终端每行都补齐到 cols）上：退一步选中整行，
+        // 总比「长按了却什么都没选」好；空行仍然什么都不做。
+        if (text.length) return { from: { row: cell.row, col: 0 }, to: { row: cell.row, col: text.length - 1 } };
+        return null;
+    }
+
+    async function copySelection() {
+        const sel = touchSel;
+        if (!sel) return;
+        const text = selText(sel);
+        if (!text) {
+            toast('没有选中内容', 'err');
+            return;
+        }
+        try {
+            await copyText(text);
+            toast('已复制 ' + text.length + ' 个字符');
+            clearTouchSelection();
+        } catch (e) {
+            toast('复制失败：' + String((e && e.message) || e), 'err');
+        }
+    }
+
+    function selectAllText() {
+        const sel = touchSel;
+        if (!sel) return;
+        sel.all = true;
+        sel.anchor = null;
+        sel.focus = null;
+        renderSel(sel);
+        toast('已选中整个缓冲区，点「复制」即可');
+    }
+
+    function clearTouchSelection() {
+        stopAutoScroll();
+        stopFlick();
+        if (touchSel && touchSel.s) {
+            if (touchSel.timer) clearTimeout(touchSel.timer);
+            const s = touchSel.s;
+            try {
+                s.term.clearSelection();
+            } catch (_) {}
+            if (s.selLayer) s.selLayer.textContent = '';
+        }
+        touchSel = null;
+        // 长按中途取消时别让两个抑制窗口残留太久
+        if (suppressUntil > Date.now() + 1000) suppressUntil = Date.now() + 500;
+        if (suppressMouseUntil > Date.now() + 1000) suppressMouseUntil = Date.now() + 500;
+        hideSelBar();
+    }
+
+    /* --------------------------------------------------- auto scrolling */
+
+    // 手指拖到终端上下边缘就继续翻历史 —— 否则选中一段长输出时，
+    // 手指一离开屏幕就没法往下了（触屏上这是最常用的一条）。
+    function stopAutoScroll() {
+        if (!autoScroll) return;
+        if (autoScroll.raf) cancelAnimationFrame(autoScroll.raf);
+        autoScroll = null;
+    }
+
+    function autoScrollTo(sel, step) {
+        if (!step || !sel || !sel.active) {
+            stopAutoScroll();
+            return;
+        }
+        if (autoScroll && autoScroll.step === step) return;
+        stopAutoScroll();
+        autoScroll = { step, last: 0, raf: 0 };
+        const tick = () => {
+            const a = autoScroll;
+            if (!a || touchSel !== sel || !sel.active) {
+                stopAutoScroll();
+                return;
+            }
+            if (Date.now() - a.last >= AUTO_MS) {
+                a.last = Date.now();
+                const before = viewportY(sel.s);
+                try {
+                    sel.s.term.scrollLines(a.step);
+                } catch (_) {}
+                const moved = viewportY(sel.s) - before;
+                // 到顶/到底就停住，别让终点继续跑
+                if (moved) {
+                    if (sel.focus) sel.focus.row = Math.max(0, sel.focus.row + moved);
+                    renderSel(sel);
+                }
+            }
+            a.raf = requestAnimationFrame(tick);
+        };
+        autoScroll.raf = requestAnimationFrame(tick);
+    }
+
+    // 松手后的惯性：原生滚动被接管了，手感得自己补回来，否则「甩一下」不动。
+    function stopFlick() {
+        if (flick && flick.raf) cancelAnimationFrame(flick.raf);
+        flick = null;
+    }
+
+    function startFlick(s, v0) {
+        stopFlick();
+        const size = cellSize(s);
+        if (!size) return;
+        let v = Math.max(-2.5, Math.min(2.5, v0)) * 16; // 每帧位移（px）
+        let acc = 0;
+        const tick = () => {
+            if (!flick) return;
+            v *= 0.94;
+            if (Math.abs(v) < 0.06) {
+                stopFlick();
+                return;
+            }
+            acc += v;
+            const lines = Math.trunc(acc / size.h);
+            if (lines) {
+                acc -= lines * size.h;
+                try {
+                    s.term.scrollLines(-lines);
+                } catch (_) {}
+            }
+            flick.raf = requestAnimationFrame(tick);
+        };
+        flick = { raf: requestAnimationFrame(tick) };
+    }
+
+    /* ------------------------------------------------------- gestures */
+
+    function beginTouchSelection(sel, byWord) {
+        const s = sel.s;
+        if (!s || !s.term || touchSel !== sel) return;
+        sel.active = true;
+        sel.all = false;
+        // 覆盖整个选择过程；松开后由 endTouchSelection 收窄
+        suppressUntil = Date.now() + 10000;
+        // 这里刻意不 blur()：收起软键盘会触发 resize，行列重排会让刚算好的坐标失效
+        const c = absCell(s, sel.x0, sel.y0);
+        sel.anchor = c;
+        sel.focus = c;
+        if (byWord) {
+            const w = wordAt(s, c);
+            if (w) {
+                sel.anchor = w.from;
+                sel.focus = w.to;
+            }
+        }
+        renderSel(sel);
+        buzz();
+    }
+
+    function updateTouchSelection(sel, x, y) {
+        if (!sel.anchor) return;
+        sel.focus = absCell(sel.s, x, y);
+        renderSel(sel);
+    }
+
+    function endTouchSelection(sel) {
+        if (sel.timer) clearTimeout(sel.timer);
+        sel.timer = null;
+        stopAutoScroll();
+        if (!sel.active) {
+            if (touchSel === sel) touchSel = null;
+            return;
+        }
+        sel.active = false;
+        suppressUntil = Date.now() + 900;
+        // 先按当前几何把文字取出来，再收软键盘：blur 会触发 resize，
+        // 行列一重排，之前算好的坐标就作废了。
+        const text = selText(sel);
+        keepSelUntil = Date.now() + 260;
+        try {
+            sel.s.term.blur();
+        } catch (_) {}
+        if (text) {
+            showSelBar(sel.x, sel.y);
+            // 键盘收起后视口变大，高亮按新几何再画一次
+            requestAnimationFrame(() => {
+                if (touchSel === sel) renderSel(sel);
+            });
+        } else {
+            clearTouchSelection();
+        }
+    }
+
+    // 双击选词：触屏上复制一个路径 / 文件名 / URL 最快的方式
+    function selectWordAt(s, x, y) {
+        const w = wordAt(s, absCell(s, x, y));
+        if (!w) return false;
+        if (touchSel) clearTouchSelection();
+        touchSel = {
+            s,
+            id: -1,
+            x0: x,
+            y0: y,
+            x,
+            y,
+            t0: Date.now(),
+            anchor: w.from,
+            focus: w.to,
+            active: false,
+            all: false,
+            mode: 'select',
+            timer: null,
+        };
+        renderSel(touchSel);
+        suppressUntil = Date.now() + 900;
+        suppressMouseUntil = Date.now() + 400;
+        // 双击前那次点击可能已经把软键盘叫出来了，收起来让选区完整可见
+        keepSelUntil = Date.now() + 260;
+        try {
+            s.term.blur();
+        } catch (_) {}
+        showSelBar(x, y);
+        buzz();
+        return true;
+    }
+
+    function bindTouchSelection() {
+        const view = $('#view-term');
+        if (!view) return;
+
+        const pointInPane = (x, y) => {
+            const s = active();
+            if (!s || !s.pane || view.hidden) return null;
+            const r = s.pane.getBoundingClientRect();
+            if (x < r.left || x > r.right || y < r.top || y > r.bottom) return null;
+            return s;
+        };
+
+        const evPoint = (ev) => {
+            const t = ev.touches && ev.touches[0];
+            return t ? { x: t.clientX, y: t.clientY } : { x: ev.clientX || 0, y: ev.clientY || 0 };
+        };
+
+        const hitSession = (ev) => {
+            // 浮动条自己的点击不参与选择手势
+            if (selBar && ev.target && selBar.contains(ev.target)) return null;
+            // 手势进行中不要再按坐标判定：手指可能已经拖出终端区域
+            if (touchSel && touchSel.s && touchSel.active) return touchSel.s;
+            const p = evPoint(ev);
+            return pointInPane(p.x, p.y);
+        };
+
+        // 全部挂在 document 的捕获阶段：比 xterm 绑在 canvas / viewport / textarea 上的
+        // 任何监听都早，它 cancel(e) / stopPropagation 也掐不到我们。
+        const DOC = { capture: true, passive: false };
+
+        // 桌面右键交还浏览器：菜单照常弹，既不粘贴也不进入我们的选区。
+        // 只拦触屏长按派发的 contextmenu（否则会在长按选词时弹出浏览器菜单）。
+        document.addEventListener(
+            'contextmenu',
+            (ev) => {
+                if (!hitSession(ev)) return;
+                if (Date.now() < suppressUntil || Date.now() - lastTouchAt < 1500) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                }
+            },
+            DOC
+        );
+
+        // 选择期间浏览器会合成 mousedown / mouseup：xterm 的 mousedown 会 focus() 并让
+        // SelectionService 重开一次鼠标选择。不拦 click，避免影响按钮与正常聚焦。
+        const blockMouse = (ev) => {
+            if (Date.now() >= suppressMouseUntil) return;
+            if (selBar && ev.target && selBar.contains(ev.target)) return;
+            if (!hitSession(ev)) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+        };
+        document.addEventListener('mousedown', blockMouse, true);
+        document.addEventListener('mouseup', blockMouse, true);
+
+        document.addEventListener(
+            'touchstart',
+            (ev) => {
+                const s = hitSession(ev);
+                if (!s) return;
+                lastTouchAt = Date.now();
+                if (ev.touches.length !== 1) {
+                    clearTouchSelection();
+                    return;
+                }
+                const t = ev.touches[0];
+                // 从 touchstart 就接管：浏览器一旦把这串触摸识别成滚动手势，就会
+                // 吞掉 touchend（选区会卡在拖动状态）。代价是原生滚动也没了，
+                // 所以下面自己按行滚 scrollback，收益是手势边界完全可控。
+                // 只 preventDefault，不 stopPropagation，xterm 自己的滚动逻辑照旧安全。
+                if (ev.cancelable) ev.preventDefault();
+                clearTouchSelection();
+                const sel = {
+                    s,
+                    id: t.identifier,
+                    x0: t.clientX,
+                    y0: t.clientY,
+                    x: t.clientX,
+                    y: t.clientY,
+                    lastY: t.clientY,
+                    lastT: Date.now(),
+                    v: 0,
+                    scrollAcc: 0,
+                    t0: Date.now(),
+                    anchor: null,
+                    focus: null,
+                    active: false,
+                    all: false,
+                    mode: '',
+                    timer: null,
+                };
+                touchSel = sel;
+                suppressMouseUntil = 0;
+                sel.timer = setTimeout(() => {
+                    if (touchSel !== sel || sel.active) return;
+                    // 长按默认选中整个词：移动端复制一段路径/文件名，这样最省事
+                    beginTouchSelection(sel, true);
+                    suppressMouseUntil = Date.now() + 10000;
+                }, LONG_PRESS_MS);
+            },
+            DOC
+        );
+
+        document.addEventListener(
+            'touchmove',
+            (ev) => {
+                const sel = touchSel;
+                if (!sel) return;
+                const t = Array.from(ev.touches).find((p) => p.identifier === sel.id);
+                if (!t) return;
+                sel.x = t.clientX;
+                sel.y = t.clientY;
+                const dyStep = t.clientY - sel.lastY;
+                sel.lastY = t.clientY;
+
+                if (sel.active) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    const r = screenRect(sel.s);
+                    const step = t.clientY < r.top + EDGE ? -1 : t.clientY > r.bottom - EDGE ? 1 : 0;
+                    // 已经进入自动滚动时不要再用触点重置终点，否则选区会来回缩。
+                    if (!(step && autoScroll && autoScroll.step === step)) {
+                        updateTouchSelection(sel, t.clientX, t.clientY);
+                    }
+                    autoScrollTo(sel, step);
+                    return;
+                }
+
+                const dx = t.clientX - sel.x0;
+                const dy = t.clientY - sel.y0;
+                // 手指一动就撤掉长按计时器：只有「真的停住」才算长按，
+                // 否则慢慢滑出去想滚历史，会被误判成选字。
+                if (sel.timer && (Math.abs(dx) > LONG_PRESS_JITTER || Math.abs(dy) > LONG_PRESS_JITTER)) {
+                    clearTimeout(sel.timer);
+                    sel.timer = null;
+                }
+                // 'wait' 是中间态，不能锁存，否则手指先动一点再滑就永远滚不动
+                if (!sel.mode) {
+                    const intent = gestureIntent(dx, dy, Date.now() - sel.t0, MOVE_TOLERANCE);
+                    if (intent !== 'wait') sel.mode = intent;
+                }
+
+                if (sel.mode === 'scroll') {
+                    if (sel.timer) clearTimeout(sel.timer);
+                    sel.timer = null;
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    // 原生滚动被接管了，按「手指移动了多少像素」换算成行自己滚。
+                    // 手指下滑（dy>0）是想看更早的输出 → scrollLines 用负行数。
+                    const size = cellSize(sel.s);
+                    if (!size) return;
+                    const dt = Math.max(1, Date.now() - sel.lastT);
+                    sel.lastT = Date.now();
+                    // 指数平滑，松手后用它算惯性
+                    sel.v = sel.v * 0.6 + (dyStep / dt) * 0.4;
+                    sel.scrollAcc += dyStep;
+                    const lines = Math.trunc(sel.scrollAcc / size.h);
+                    if (lines) {
+                        sel.scrollAcc -= lines * size.h;
+                        try {
+                            sel.s.term.scrollLines(-lines);
+                        } catch (_) {}
+                    }
+                    return;
+                }
+
+                if (sel.mode === 'select') {
+                    // 「按在字 A 上 → 拖到字 B」：不用等长按，立刻开始选字，
+                    // 起点就是按下那个字，终点是手指下的字。
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (sel.timer) clearTimeout(sel.timer);
+                    sel.timer = null;
+                    beginTouchSelection(sel, false);
+                    suppressMouseUntil = Date.now() + 10000;
+                    updateTouchSelection(sel, t.clientX, t.clientY);
+                }
+            },
+            DOC
+        );
+
+        const finish = (ev) => {
+            const sel = touchSel;
+            if (!sel) return;
+            const tap = !sel.active && sel.mode !== 'scroll' && isTapLike(sel.x - sel.x0, sel.y - sel.y0, Date.now() - sel.t0, MOVE_TOLERANCE);
+            if (sel.active) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                // 只有真正进入过选区才开抑制窗口，普通点击/滚动不受影响
+                suppressMouseUntil = Date.now() + 400;
+            } else if (sel.mode === 'scroll' && Math.abs(sel.v) > 0.08) {
+                // 甩一下继续滑：只在确实是滚动、且松手时还有速度时触发
+                startFlick(sel.s, sel.v);
+            } else if (tap) {
+                // 双击 → 选中手指下的整个词
+                const prev = lastTap;
+                const dbl = prev && Date.now() - prev.t < 320 && Math.abs(sel.x - prev.x) < 28 && Math.abs(sel.y - prev.y) < 28;
+                if (dbl && selectWordAt(sel.s, sel.x, sel.y)) {
+                    lastTap = null;
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    return;
+                }
+                lastTap = { x: sel.x, y: sel.y, t: Date.now() };
+                // touchstart 被 preventDefault 后浏览器不会合成 mousedown / 自动聚焦，
+                // 纯点击要手动补一次，否则触屏点终端弹不出软键盘。
+                try {
+                    sel.s.term.focus();
+                } catch (_) {}
+            }
+            // 系统手势（放大镜 / callout）可能派发 touchcancel：选区已经画出来了，
+            // 别把它丢掉，照样给复制条。
+            endTouchSelection(sel);
+        };
+        document.addEventListener('touchend', finish, DOC);
+        document.addEventListener('touchcancel', finish, DOC);
+
+        // 兜底：手指一抬起浏览器就可能把整串触摸转成滚动手势，
+        // 这时 touchend / touchcancel 都可能不再派发（自动翻历史时最容易复现），
+        // 选区会一直卡在拖动状态。pointerup 不受这个影响，用它补一次收尾。
+        // 软键盘弹出 / 转屏会让终端重排：高亮按新几何重画一次，别停在旧位置
+        const reflow = () => {
+            if (!touchSel) return;
+            requestAnimationFrame(() => {
+                if (touchSel) renderSel(touchSel);
+            });
+        };
+        window.addEventListener('resize', reflow, { passive: true });
+        if (window.visualViewport) window.visualViewport.addEventListener('resize', reflow, { passive: true });
+
+        document.addEventListener(
+            'pointerup',
+            (ev) => {
+                if (ev.pointerType === 'mouse') return;
+                const sel = touchSel;
+                if (!sel || !sel.active) return;
+                setTimeout(() => {
+                    if (touchSel === sel && sel.active) endTouchSelection(sel);
+                }, 120);
+            },
+            true
+        );
+    }
+
     /* ------------------------------------------------- overscroll guard */
 
     // 终端里上下滑看历史时，旧版 iOS Safari 会把「滚到顶后继续下拉」解释成
@@ -395,6 +1041,8 @@ export function createTerminalView(cfg) {
             'touchmove',
             (ev) => {
                 if (y0 == null || !ev.touches.length) return;
+                // 正在选字，别插手
+                if (touchSel && touchSel.active) return;
                 const t = ev.touches[0];
                 const s = active();
                 if (!s || !s.pane) return;
@@ -793,6 +1441,35 @@ export function createTerminalView(cfg) {
         });
         term.onResize(({ cols, rows }) => send(s, { t: 'resize', cols, rows }));
 
+        // 滚动（翻历史、自动滚动、键盘弹出重排）会让屏幕坐标和内容错位：
+        // 正在拖的选区按新几何重画，已经完成的选区直接收掉，避免高亮浮在错的位置。
+        const vp = term.element && term.element.querySelector('.xterm-viewport');
+        if (vp) {
+            vp.addEventListener(
+                'scroll',
+                () => {
+                    if (!touchSel || touchSel.s !== s) return;
+                    // 选区还看得见就按新几何重画（收键盘导致的重排也走这条）；
+                    // 整个滚出视口了就收起来，免得留一条悬空的浮动条。
+                    if (Date.now() < keepSelUntil) {
+                        // 刚收起/弹出软键盘触发的重排：按新几何重画，别把选区丢掉
+                        renderSel(touchSel);
+                        return;
+                    }
+                    const band = visibleBand(s);
+                    const a = touchSel.anchor;
+                    const z = touchSel.focus;
+                    let visible = true;
+                    if (!touchSel.all && a && z) {
+                        visible = Math.max(a.row, z.row) >= band.first && Math.min(a.row, z.row) <= band.last;
+                    }
+                    if (visible) renderSel(touchSel);
+                    else clearTouchSelection();
+                },
+                { passive: true }
+            );
+        }
+
         setActive(id, true);
         connect(s);
         return s;
@@ -801,6 +1478,8 @@ export function createTerminalView(cfg) {
     function setActive(id, silent) {
         const s = state.sessions.find((x) => x.id === id);
         if (!s) return;
+        // 切到别的标签时收起上一个会话的选区与浮动条
+        if (touchSel && touchSel.s && touchSel.s.id !== id) clearTouchSelection();
         state.activeId = id;
         for (const other of state.sessions) {
             other.pane.classList.toggle('on', other.id === id);
@@ -823,6 +1502,7 @@ export function createTerminalView(cfg) {
         const idx = state.sessions.findIndex((s) => s.id === id);
         if (idx < 0) return;
         const s = state.sessions[idx];
+        if (touchSel && touchSel.s === s) clearTouchSelection();
         failSftp(s, '会话已关闭');
         try {
             if (s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ t: 'close' }));
@@ -945,6 +1625,8 @@ export function createTerminalView(cfg) {
         buildKeys();
         renderTabs();
         renderHostbar();
+        // 只绑一次，挂在 #view-term 捕获阶段，覆盖所有会话的 pane
+        bindTouchSelection();
         // 防止上下翻历史时带出浏览器的下拉刷新
         bindOverscrollGuard();
 
