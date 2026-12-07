@@ -309,26 +309,36 @@
     inset: 0;
     display: none;
     padding: 8px 4px 0 12px;
-    /* 长按 / 右键的选择与复制交给浏览器原生菜单 */
+    /* 桌面端保留原生文本选择：右键菜单里的「复制」才有内容可选 */
     -webkit-touch-callout: auto;
     -webkit-user-select: text;
     user-select: text;
 }
-/* -webkit-touch-callout 不继承：xterm 自带的 user-select:none 也要在这里覆盖，
-   否则 iOS 长按不会弹系统「选择 / 拷贝」菜单。 */
+/* -webkit-touch-callout 不继承，xterm 自带的 user-select:none 也要在这里覆盖 */
 .pane * {
     -webkit-touch-callout: auto;
     -webkit-user-select: text;
     user-select: text;
 }
-/* 放行浏览器原生滚动与长按手势；下拉刷新仍由 overscroll-behavior 和
-   term.js 里的 overscroll guard 兜底。 */
-.pane,
-.pane .xterm,
-.pane .xterm-viewport,
-.pane .xterm-screen,
-.pane .xterm-rows {
-    touch-action: auto;
+/* 触屏反过来：长按手势必须收回来自绘选区。
+   只要 user-select:text + touch-callout:auto 还开着，浏览器就会把长按判成原生
+   选字；iOS 一旦进入原生选择就直接发 touchcancel 掐断触摸流，后续 touchmove
+   全部丢失 —— 表现正是「长按之后拖不动」。touch-action 一起收掉：xterm 的
+   viewport 本来就用 JS 改 scrollTop 滚动，放开只会和拖动抢手势。 */
+@media (hover: none) and (pointer: coarse) {
+    .pane,
+    .pane * {
+        -webkit-touch-callout: none;
+        -webkit-user-select: none;
+        user-select: none;
+    }
+    .pane,
+    .pane .xterm,
+    .pane .xterm-viewport,
+    .pane .xterm-screen,
+    .pane .xterm-rows {
+        touch-action: none;
+    }
 }
 .pane.on {
     display: block;
@@ -362,20 +372,7 @@
 
 /* --------------------------------------------- mobile long-press selection */
 
-/* 自绘选区高亮：不依赖 xterm 的 selection layer，触摸手势怎么折腾都不会被清掉 */
-.tsel-layer {
-    position: absolute;
-    inset: 0;
-    z-index: 3;
-    overflow: hidden;
-    pointer-events: none;
-}
-.tsel-row {
-    position: absolute;
-    background: rgba(240, 61, 8, 0.34);
-    border-radius: 2px;
-    pointer-events: none;
-}
+/* 选区高亮直接用 xterm 自己的 selection layer（term.select），这里只管浮动菜单 */
 .sel-bar {
     position: absolute;
     z-index: 20;

@@ -152,3 +152,25 @@ test('clipRows：跨几千行的选区只保留视口内的行', () => {
     assert.deepEqual(clipRows(spans, 600, 620), []);
     assert.deepEqual(clipRows(null, 0, 10), []);
 });
+
+test('term.js 调 term.select() 只传 3 个参数（xterm 签名是 select(col, row, length)）', async () => {
+    // 回归防线：曾经写成 select(col, row, endCol, endRow)，第 4 个参数被 xterm
+    // 直接丢掉、第 3 个被当成「字符数」，于是长按拖选的高亮永远只有锚点行上
+    // 的一小段，纵向拖动完全不跟手。
+    const { readFile } = await import('node:fs/promises');
+    const src = await readFile(new URL('../public/js/term.js', import.meta.url), 'utf8');
+    const calls = [...src.matchAll(/\.select\(([^()]*)\)/g)].map((m) => m[1].trim());
+    assert.ok(calls.length > 0, 'term.js 里应该至少有 1 处 select() 调用');
+    for (const args of calls) {
+        const n = args ? args.split(',').length : 0;
+        assert.equal(n, 3, `select() 必须 3 个参数，实际 ${n} 个：${args}`);
+    }
+});
+
+test('term.js 给 term.select() 的行号不做 viewportY 平移（xterm 要绝对缓冲区行）', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const src = await readFile(new URL('../public/js/term.js', import.meta.url), 'utf8');
+    const body = src.slice(src.indexOf('function applyPressSelection'), src.indexOf('function applyPressSelection') + 1200);
+    assert.ok(/selectionRange\(/.test(body), 'applyPressSelection 应该复用 selectionRange 算 length');
+    assert.ok(!/row\s*-\s*base/.test(body), '行号不能减 viewportY：xterm 内部已经减过 ydisp');
+});

@@ -1,7 +1,7 @@
 /* Terminal view: tabs, panes, websocket sessions, live host metrics, key bar. */
 
 import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText } from './ui.js';
-import { shouldBlockPullToRefresh, wordRange, joinLines, selectionRows } from './touch-select.js';
+import { shouldBlockPullToRefresh, wordRange, joinLines, selectionRows, selectionRange } from './touch-select.js';
 
 const THEME = {
     background: '#070910',
@@ -9,6 +9,9 @@ const THEME = {
     cursor: '#ff7a4d',
     cursorAccent: '#070910',
     selectionBackground: 'rgba(255, 122, 77, 0.26)',
+    // 长按拖选时终端并没有 focus，xterm 会退回「非活动选区」配色 —— 不设这个
+    // 高亮会淡到几乎看不见，用户就以为根本没选中。
+    selectionInactiveBackground: 'rgba(255, 122, 77, 0.26)',
     black: '#171b22',
     red: '#ff7a70',
     green: '#5ddb8b',
@@ -429,6 +432,7 @@ export function createTerminalView(cfg) {
     let pressDragging = false;
 
     function hidePressMenu(clearSelection) {
+        stopPressAutoScroll();
         if (pressOutside) {
             document.removeEventListener('pointerdown', pressOutside, true);
             document.removeEventListener('touchstart', pressOutside, true);
@@ -497,18 +501,51 @@ export function createTerminalView(cfg) {
         return joinLines(parts);
     }
 
+    // 把「绝对缓冲区行」选区画到 xterm 上。
+    //
+    // 两个坑（都是真机上「拖了没反应」的直接原因）：
+    //  1) 签名是 select(column, row, length)，第三个参数是「自起点起的字符数」，
+    //     不是结束列。写成 select(col, row, endCol, endRow) 时第 4 个参数被
+    //     直接丢掉，高亮永远是「锚点行上 endCol 个字符」—— 纵向拖一点都不动。
+    //  2) row 必须是绝对缓冲区行（DomRenderer 自己会减 ydisp）。传视口行的话，
+    //     一旦往上翻过历史（ydisp>0），算出来是负行，xterm 直接什么都不画。
     function applyPressSelection(s) {
         if (!pressSel || pressSel.s !== s) return;
-        const a = pressSel.anchor;
-        const z = pressSel.focus;
-        const start = a.row < z.row || (a.row === z.row && a.col <= z.col) ? a : z;
-        const end = start === a ? z : a;
-        const base = s.term.buffer.active.viewportY;
+        const cols = s.term.cols || 1;
         const rows = s.term.rows || 1;
-        const clampRow = (r) => Math.max(0, Math.min(rows - 1, r - base));
+        const base = s.term.buffer.active.viewportY;
+        const lo = base;
+        const hi = base + rows - 1;
+        const clamp = (r) => Math.max(lo, Math.min(hi, r));
+        const a = { row: clamp(pressSel.anchor.row), col: pressSel.anchor.col };
+        const z = { row: clamp(pressSel.focus.row), col: pressSel.focus.col };
+        const r = selectionRange(cols, a, z, 0);
         try {
-            s.term.select(start.col, clampRow(start.row), end.col, clampRow(end.row));
+            s.term.select(r.col, r.row, r.length);
         } catch (_) {}
+    }
+
+    /* 拖到视口上下边缘时自动滚 scrollback：屏幕上只有 rows 行，
+       不自动滚就永远选不到一屏以外的内容。 */
+    let pressAuto = 0;
+    let pressAutoDir = 0;
+
+    function stopPressAutoScroll() {
+        if (pressAuto) cancelAnimationFrame(pressAuto);
+        pressAuto = 0;
+        pressAutoDir = 0;
+    }
+
+    function tickPressAutoScroll(s) {
+        pressAuto = 0;
+        if (!pressSel || pressSel.s !== s || !pressAutoDir) return;
+        const before = s.term.buffer.active.viewportY;
+        s.term.scrollLines(pressAutoDir);
+        const moved = s.term.buffer.active.viewportY - before;
+        // 缓冲区跟着滚了，终点也要同步位移，否则选区会原地不动
+        if (moved) pressSel.focus.row += moved;
+        applyPressSelection(s);
+        pressAuto = requestAnimationFrame(() => tickPressAutoScroll(s));
     }
 
     // 长按激活后拖动：只移动 focus，anchor 保持按下时的位置
@@ -518,6 +555,16 @@ export function createTerminalView(cfg) {
         if (!c) return;
         pressSel.focus = { row: c.row, col: c.col };
         applyPressSelection(s);
+        const pane = s.pane && s.pane.getBoundingClientRect();
+        let dir = 0;
+        if (pane) {
+            const EDGE = 26;
+            if (y < pane.top + EDGE) dir = -1;
+            else if (y > pane.bottom - EDGE) dir = 1;
+        }
+        pressAutoDir = dir;
+        if (dir && !pressAuto) pressAuto = requestAnimationFrame(() => tickPressAutoScroll(s));
+        if (!dir) stopPressAutoScroll();
     }
 
     function allBufferText(s) {
@@ -533,11 +580,16 @@ export function createTerminalView(cfg) {
     function showPressMenu(s, x, y) {
         hidePressMenu();
         const picked = pickAt(s, x, y);
+        const at = cellAtPoint(s, x, y);
         pressSession = s;
         if (picked) {
             pressSel = { s, anchor: { row: picked.row, col: picked.from }, focus: { row: picked.row, col: picked.to } };
-            applyPressSelection(s);
+        } else if (at) {
+            // 按在空行 / 行尾填充区：没有「词」可选，但也要立一个锚点，
+            // 否则这一下就彻底拖不动了
+            pressSel = { s, anchor: { row: at.row, col: at.col }, focus: { row: at.row, col: at.col } };
         }
+        if (pressSel) applyPressSelection(s);
         const copy = async (text, msg) => {
             hidePressMenu(true);
             if (!text) {
@@ -594,9 +646,16 @@ export function createTerminalView(cfg) {
     // 触屏长按结束后浏览器合成的那次 mousedown 也会走它 —— 系统「选择 / 拷贝」
     // 菜单因此弹不出来。这里只把长按后的那一次合成 mousedown 挡在 xterm 之外，
     // 普通轻点照旧交给 xterm 聚焦、弹软键盘。
+    //
+    // 手势走 Pointer Events 而不是 touch：真机上 touchmove 一旦被合成器判定成
+    // 滚动手势就不再派发给 JS（我们自己的模拟测试里同样是「只有第一个 touchmove
+    // 到达，之后全丢」），拖动扩选会突然失灵；pointermove 不受这个影响，配合
+    // CSS 的 touch-action:none 能一路跟到底。touch 只留一条：选区激活后掐断
+    // xterm 自己的 touchmove 滚动。
     function bindNativeLongPress() {
         const view = $('#view-term');
         if (!view) return;
+        const hasPointer = typeof window.PointerEvent === 'function';
         let press = null;
         let suppressUntil = 0;
         const inPane = (x, y) => {
@@ -605,53 +664,96 @@ export function createTerminalView(cfg) {
             const r = s.pane.getBoundingClientRect();
             return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
         };
-        document.addEventListener(
-            'touchstart',
-            (ev) => {
-                if (ev.touches.length !== 1) return;
-                const t = ev.touches[0];
-                if (!inPane(t.clientX, t.clientY)) return;
-                press = { id: t.identifier, x: t.clientX, y: t.clientY, timer: 0 };
-                const p = press;
-                p.timer = setTimeout(() => {
-                    if (press !== p) return;
-                    const s = active();
-                    if (!s) return;
-                    p.active = true;
-                    p.s = s;
-                    pressDragging = true;
-                    suppressUntil = Date.now() + 1200;
-                    showPressMenu(s, p.x, p.y);
-                }, 420);
-            },
-            { capture: true, passive: true }
-        );
-        document.addEventListener(
-            'touchmove',
-            (ev) => {
-                if (!press) return;
-                const t = Array.from(ev.touches).find((p) => p.identifier === press.id);
-                if (!t) return;
-                if (press.active) {
-                    // 选区已激活：跟着手指扩/缩范围，别让页面滚走
-                    updatePressSelection(press.s, t.clientX, t.clientY);
-                    if (ev.cancelable) ev.preventDefault();
-                    return;
-                }
-                if (Math.abs(t.clientX - press.x) + Math.abs(t.clientY - press.y) > 10) {
-                    clearTimeout(press.timer);
-                    press = null;
-                }
-            },
-            { capture: true, passive: false }
-        );
-        const end = () => {
+        const arm = (x, y) => {
+            if (press) return;
+            const p = { x, y, timer: 0, active: false };
+            press = p;
+            p.timer = setTimeout(() => {
+                if (press !== p) return;
+                const s = active();
+                if (!s) return;
+                p.active = true;
+                p.s = s;
+                pressDragging = true;
+                suppressUntil = Date.now() + 700;
+                showPressMenu(s, p.x, p.y);
+            }, 420);
+        };
+        const drop = () => {
             if (press) clearTimeout(press.timer);
             pressDragging = false;
             press = null;
+            stopPressAutoScroll();
         };
-        document.addEventListener('touchend', end, { capture: true, passive: true });
-        document.addEventListener('touchcancel', end, { capture: true, passive: true });
+        // 返回 true 表示这次移动属于「扩选」，调用方该把默认行为挡掉
+        const track = (x, y) => {
+            if (!press) return false;
+            if (!press.active) {
+                if (Math.abs(x - press.x) + Math.abs(y - press.y) > 10) drop();
+                return false;
+            }
+            updatePressSelection(press.s, x, y);
+            return true;
+        };
+
+        if (hasPointer) {
+            document.addEventListener(
+                'pointerdown',
+                (ev) => {
+                    if (ev.pointerType === 'mouse') return; // 桌面右键留给浏览器
+                    if (!ev.isPrimary) return;
+                    if (!inPane(ev.clientX, ev.clientY)) return;
+                    arm(ev.clientX, ev.clientY);
+                },
+                { capture: true, passive: true }
+            );
+            document.addEventListener(
+                'pointermove',
+                (ev) => {
+                    if (ev.pointerType === 'mouse') return;
+                    if (track(ev.clientX, ev.clientY) && ev.cancelable) ev.preventDefault();
+                },
+                { capture: true, passive: false }
+            );
+            document.addEventListener('pointerup', drop, { capture: true, passive: true });
+            document.addEventListener('pointercancel', drop, { capture: true, passive: true });
+        } else {
+            document.addEventListener(
+                'touchstart',
+                (ev) => {
+                    if (ev.touches.length !== 1) return;
+                    const t = ev.touches[0];
+                    if (!inPane(t.clientX, t.clientY)) return;
+                    arm(t.clientX, t.clientY);
+                },
+                { capture: true, passive: true }
+            );
+            document.addEventListener(
+                'touchmove',
+                (ev) => {
+                    const t = ev.touches && ev.touches[0];
+                    if (!t) return;
+                    if (track(t.clientX, t.clientY) && ev.cancelable) ev.preventDefault();
+                },
+                { capture: true, passive: false }
+            );
+            document.addEventListener('touchend', drop, { capture: true, passive: true });
+            document.addEventListener('touchcancel', drop, { capture: true, passive: true });
+        }
+
+        // 选区激活后必须掐断 xterm 自己的 touchmove：它在 .xterm 上把
+        // viewport.scrollTop 跟着手指改，拖动时缓冲区在脚下滑走、锚点漂移，
+        // 看上去就是「选了没反应」。
+        document.addEventListener(
+            'touchmove',
+            (ev) => {
+                if (!press || !press.active) return;
+                ev.stopPropagation();
+                if (ev.cancelable) ev.preventDefault();
+            },
+            { capture: true, passive: false }
+        );
+
         document.addEventListener(
             'mousedown',
             (ev) => {
