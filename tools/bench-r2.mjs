@@ -6,43 +6,63 @@
  * 用 tests/helpers.mjs 的 MemoryBucket 包一层人工延迟（每次 R2 操作 20ms，
  * list 每页最多 10 条，模拟真实 R2 的分页往返），种子 100 台主机，
  * 测以下场景，各跑 3 次取中位，输出 JSON：
- *   - listJSON_hosts：列出并回读 100 台主机（对照项，改动前后应基本不变）
+ *   - hosts_read_legacy：list + 逐条 GET 回读 100 台主机（旧读法，对照项）
+ *   - hosts_read_digest：list 带 customMetadata 一次拿全（新读法）
+ *   - api_hosts：GET /api/hosts（走新读法）
  *   - startup_sequential：启动时 7 个接口逐个 fetch（/api/hosts、groups、
  *     keys、creds、snippets、known、state）
- *   - bootstrap：单次 GET /api/bootstrap（改动前不存在，记 null）
+ *   - bootstrap：单次 GET /api/bootstrap
+ *   - groups_read：GET /api/groups（要扫主机才能派生分组）
+ *   - groups_add：POST /api/groups op=add
  *   - decrypt_x10_shared：同一模块实例内 decryptSecret ×10（主密钥缓存命中）
  *   - decrypt_x10_cold_each：每次 decrypt 都用全新模块实例（模拟无缓存，
  *     每次都要读一次 sys/master，作为缓存价值的参照）
  *   - conn_scan_full：slidingBudget 原来的全量 list（60 条 conn 记录）
- *   - conn_scan_limited：listLimited(limit+1)（改动前不存在，记 null）
+ *   - conn_scan_limited：listLimited(limit+1)
+ *
+ * 每个场景同时给出 R2 子请求数（get + list + put + delete）：免费计划
+ * 上限是每请求 50 个，逐条 GET 的方案在 100 台主机时就超了。
  *
  * 注意：不要用 git stash 跑基线——直接在改动前跑一次、改动后再跑一次对比。
  */
 import worker from '../src/worker.js';
 import { MemoryBucket, makeEnv, call, cookieFrom, ADMIN, SETUP_TOKEN } from '../tests/helpers.mjs';
-import { listJSON, list, putJSONAll } from '../src/store.js';
+import { listJSON, list, putJSONAll, listDigest } from '../src/store.js';
 import * as store from '../src/store.js';
 
 const DELAY_MS = 20;
-const PAGE_SIZE = 10;
+// 真实 R2 的 list 一次最多给 1000 条；默认用 10 条/页模拟最坏分页，
+// 用 --page-size=100 可以看「一页装下 100 台主机」时的真实首屏。
+const PAGE_SIZE = Number((process.argv.find((a) => a.startsWith('--page-size=')) || '').split('=')[1]) || 10;
 const HOST_COUNT = 100;
 const REPS = 3;
 
 /** 每次 R2 操作固定延迟；list 每页只给 10 条，模拟真实 R2 分页。 */
 class DelayBucket extends MemoryBucket {
+    constructor() {
+        super();
+        this.calls = { get: 0, list: 0, put: 0, delete: 0 };
+    }
+    resetCalls() {
+        this.calls = { get: 0, list: 0, put: 0, delete: 0 };
+    }
     async get(key) {
+        this.calls.get++;
         await sleep(DELAY_MS);
         return super.get(key);
     }
     async put(key, value, opts) {
+        this.calls.put++;
         await sleep(DELAY_MS);
         return super.put(key, value, opts);
     }
     async delete(key) {
+        this.calls.delete++;
         await sleep(DELAY_MS);
         return super.delete(key);
     }
     async list(query) {
+        this.calls.list++;
         await sleep(DELAY_MS);
         const q = { ...(query || {}), limit: Math.min(query && query.limit ? query.limit : 1000, PAGE_SIZE) };
         return super.list(q);
@@ -73,21 +93,27 @@ async function setupEnv() {
     if (res.status !== 200) throw new Error('setup 失败: ' + res.text);
     const cookie = cookieFrom(res);
     // 种子数据：100 台主机、10 密钥、10 常用账号、20 片段、10 条 known-host
+    // 主机按「新写入方式」落盘：正文 + 列表页投影一起写（customMetadata.d），
+    // 这样 hosts_read_legacy / hosts_read_digest 跑的是同一份数据，只差读法。
     const hosts = [];
     for (let i = 0; i < HOST_COUNT; i++) {
-        hosts.push({
-            key: 'hosts/h' + String(i).padStart(3, '0'),
-            rec: {
-                id: 'h' + String(i).padStart(3, '0'),
-                name: 'host-' + i,
-                host: '203.0.113.' + ((i % 250) + 1),
-                port: 22,
-                username: 'root',
-                authType: 'password',
-                group: i % 3 === 0 ? 'prod' : i % 3 === 1 ? 'dev' : '',
-                createdAt: 1700000000000 + i,
-            },
-        });
+        const rec = {
+            id: 'h' + String(i).padStart(3, '0'),
+            name: 'host-' + i,
+            host: '203.0.113.' + ((i % 250) + 1),
+            port: 22,
+            username: 'root',
+            authType: 'password',
+            group: i % 3 === 0 ? 'prod' : i % 3 === 1 ? 'dev' : '',
+            createdAt: 1700000000000 + i,
+            secretEnc: 'v1:AAAAAAAAAAAAAAAA:cccccccccccccccccccccccc',
+        };
+        // 等价于 worker.js 里的 publicHost(rec)
+        const projection = {
+            id: rec.id, name: rec.name, host: rec.host, port: rec.port, username: rec.username,
+            authType: rec.authType, group: rec.group, createdAt: rec.createdAt, hasSecret: true,
+        };
+        hosts.push({ key: 'hosts/' + rec.id, rec, meta: store.digestMeta(projection) });
     }
     const keys = Array.from({ length: 10 }, (_, i) => ({
         id: 'k' + i, name: 'key-' + i, algo: 'ed25519', fingerprint: 'SHA256:xxxx' + i, keyEnc: 'v1:AAAAAAAAAAAAAAAA:bbbbbbbbbbbbbbbbbbbbbbbb', createdAt: 1700000000000,
@@ -96,10 +122,10 @@ async function setupEnv() {
         id: 'c' + i, name: 'cred-' + i, username: 'user' + i, passEnc: 'v1:AAAAAAAAAAAAAAAA:bbbbbbbbbbbbbbbbbbbbbbbb', createdAt: 1700000000000,
     }));
     const snippets = Array.from({ length: 20 }, (_, i) => ({ id: 's' + i, name: 'snip-' + i, command: 'echo ' + i }));
-    const known = Array.from({ length: 10 }, (_, i) => ({
-        key: 'known/203.0.113.' + (i + 1) + ':22',
-        rec: { host: '203.0.113.' + (i + 1), port: 22, algo: 'ssh-ed25519', fingerprint: 'SHA256:yyyy' + i },
-    }));
+    const known = Array.from({ length: 10 }, (_, i) => {
+        const rec = { host: '203.0.113.' + (i + 1), port: 22, type: 'ssh-ed25519', fingerprint: 'SHA256:yyyy' + i, addedAt: 1700000000000 };
+        return { key: 'known/203.0.113.' + (i + 1) + ':22', rec, meta: store.digestMeta(rec) };
+    });
     await putJSONAll(env, [
         ...hosts,
         ...known,
@@ -118,15 +144,40 @@ async function setupEnv() {
 
 async function runScenario(name, fn) {
     const runs = [];
-    for (let i = 0; i < REPS; i++) runs.push(Math.round((await timed(fn)) * 10) / 10);
-    return { runs, median_ms: median(runs) };
+    let calls = null;
+    for (let i = 0; i < REPS; i++) {
+        if (typeof globalThis.__bucket !== 'undefined') globalThis.__bucket.resetCalls();
+        runs.push(Math.round((await timed(fn)) * 10) / 10);
+        if (typeof globalThis.__bucket !== 'undefined') {
+            const c = globalThis.__bucket.calls;
+            calls = { get: c.get, list: c.list, put: c.put, delete: c.delete, total: c.get + c.list + c.put + c.delete };
+        }
+    }
+    return { runs, median_ms: median(runs), subrequests: calls };
 }
 
 async function main() {
     const { env, cookie, connPrefix } = await setupEnv();
+    globalThis.__bucket = env.BUCKET;
     const results = {};
 
-    results.listJSON_hosts = await runScenario('listJSON_hosts', () => listJSON(env, 'hosts/'));
+    // 旧读法：list 翻页 + 逐条 GET 回读正文
+    results.hosts_read_legacy = await runScenario('hosts_read_legacy', () => listJSON(env, 'hosts/'));
+    // 新读法：list 带 customMetadata 一次拿全，0 次正文 GET
+    results.hosts_read_digest = await runScenario('hosts_read_digest', () =>
+        listDigest(env, 'hosts/', (rec) => rec)
+    );
+
+    results.api_hosts = await runScenario('api_hosts', async () => {
+        const r = await call(env, '/api/hosts', { cookie });
+        if (r.status !== 200) throw new Error('/api/hosts -> ' + r.status + ' ' + r.text);
+        if (r.json.hosts.length !== HOST_COUNT) throw new Error('主机数量不对: ' + r.json.hosts.length);
+    });
+
+    results.groups_read = await runScenario('groups_read', async () => {
+        const r = await call(env, '/api/groups', { cookie });
+        if (r.status !== 200) throw new Error('/api/groups -> ' + r.status + ' ' + r.text);
+    });
 
     // 分组新增：改动前写完会再 listJSON(hosts/) 一遍构造响应（100 台主机 = 十几次 R2 往返）
     results.groups_add = await runScenario('groups_add', async () => {

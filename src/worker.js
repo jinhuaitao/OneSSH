@@ -3,7 +3,7 @@ import { Terminal, pruneOldLogs } from './session.js';
 import { normalizeHost, isPublicHost } from './hostaddr.js';
 import { connect } from 'cloudflare:sockets';
 import * as auth from './auth.js';
-import { getJSON, putJSON, del, delAll, list, listLimited, getBytes, listJSON, putJSONAll } from './store.js';
+import { getJSON, putJSON, del, delAll, list, listLimited, getBytes, listJSON, listDigest, digestMeta, putJSONAll } from './store.js';
 import { renderShell } from './pages.js';
 import { loadPrivateKey } from './ssh/keys.js';
 import { fingerprint } from './ssh/crypto.js';
@@ -141,6 +141,23 @@ function publicHost(h) {
     return { ...rest, host: normalizeHost(h.host) || h.host, hasSecret: Boolean(secretEnc || keyEnc || h.keyId || h.credId) };
 }
 
+/**
+ * 写主机的唯一入口：正文和「列表页投影」一起落盘。
+ * 投影（publicHost 的结果，不含任何密文）进 customMetadata，列表页因此
+ * 一次 list 就能拼出全部主机，不用逐条 GET。所有写主机的地方都必须走
+ * 这里，否则列表会读到旧摘要 —— tests/data.test.mjs 里有守卫用例。
+ */
+function hostPut(env, key, rec) {
+    return putJSON(env, key, rec, digestMeta(publicHost(rec)));
+}
+
+async function putHosts(env, pairs) {
+    await putJSONAll(
+        env,
+        pairs.map((p) => ({ key: p.key, rec: p.rec, meta: digestMeta(publicHost(p.rec)) }))
+    );
+}
+
 /* ---------------------------------------------------------------- groups */
 
 const GROUP_MAX = 40;
@@ -152,8 +169,8 @@ function cleanGroupName(v) {
     return name;
 }
 
-/** 从已读到的 sys/groups 记录 + 主机列表派生分组名（不额外读 R2）。 */
-function deriveGroups(groupsRec, hostPairs) {
+/** 从已读到的 sys/groups 记录 + 主机列表投影派生分组名（不额外读 R2）。 */
+function deriveGroups(groupsRec, hostItems) {
     const out = [];
     const seen = new Set();
     const stored = groupsRec && Array.isArray(groupsRec.groups)
@@ -167,8 +184,9 @@ function deriveGroups(groupsRec, hostPairs) {
         }
     }
     // hosts saved before groups were a first-class concept still count
-    for (const { rec } of hostPairs) {
-        const name = rec && String(rec.group || '').trim();
+    for (const it of hostItems) {
+        const h = it && (it.data || it.rec);
+        const name = h && String(h.group || '').trim();
         if (name && !seen.has(name)) {
             seen.add(name);
             out.push(name);
@@ -177,33 +195,27 @@ function deriveGroups(groupsRec, hostPairs) {
     return out;
 }
 
-async function listGroups(env, groupsRec, hostPairs) {
-    // 两路读互相独立，并行发；调用方传了已读到的就不再重复读
-    const [rec, pairs] = await Promise.all([
-        groupsRec === undefined ? getJSON(env, 'sys/groups') : Promise.resolve(groupsRec),
-        hostPairs === undefined ? listJSON(env, 'hosts/') : Promise.resolve(hostPairs),
-    ]);
-    return deriveGroups(rec, pairs);
+// 这几个 save* 都接受「调用方刚读到的记录」：写之前再读一次同一个 key 是纯浪费
+// （每次写多 20-50ms 的一次 R2 往返）。调用方没传才回退到自己读。
+// 版本号仍然按「读到的那一版 +1」算，和原来一致。
+async function saveGroups(env, groups, rec) {
+    const base = rec !== undefined ? rec : await getJSON(env, 'sys/groups');
+    await putJSON(env, 'sys/groups', bumped(base, { groups }));
 }
 
-async function saveGroups(env, groups) {
-    const rec = await getJSON(env, 'sys/groups');
-    await putJSON(env, 'sys/groups', bumped(rec, { groups }));
+async function saveKeys(env, keys, rec) {
+    const base = rec !== undefined ? rec : await getJSON(env, 'sys/keys');
+    await putJSON(env, 'sys/keys', bumped(base, { keys }));
 }
 
-async function saveKeys(env, keys) {
-    const rec = await getJSON(env, 'sys/keys');
-    await putJSON(env, 'sys/keys', bumped(rec, { keys }));
+async function saveCreds(env, creds, rec) {
+    const base = rec !== undefined ? rec : await getJSON(env, 'sys/creds');
+    await putJSON(env, 'sys/creds', bumped(base, { creds }));
 }
 
-async function saveCreds(env, creds) {
-    const rec = await getJSON(env, 'sys/creds');
-    await putJSON(env, 'sys/creds', bumped(rec, { creds }));
-}
-
-async function saveSnippets(env, snippets) {
-    const rec = await getJSON(env, 'sys/snippets');
-    await putJSON(env, 'sys/snippets', bumped(rec, { snippets }));
+async function saveSnippets(env, snippets, rec) {
+    const base = rec !== undefined ? rec : await getJSON(env, 'sys/snippets');
+    await putJSON(env, 'sys/snippets', bumped(base, { snippets }));
 }
 
 const SNIPPET_GROUP_MAX = 40;
@@ -225,7 +237,7 @@ async function retagHosts(env, from, to) {
         rec.updatedAt = Date.now();
         changed.push({ key, rec });
     }
-    await putJSONAll(env, changed);
+    await putHosts(env, changed);
     return changed.length;
 }
 
@@ -483,22 +495,22 @@ async function handleApi(request, env, url) {
         // 各自先读会话、再读数据，R2 往返全串起来。7 路读互相独立，Worker
         // 内一次 Promise.all 发完，只剩一次浏览器往返。
         // keys/creds 只返回去敏后的 publicKeyMeta/publicCredMeta，和原接口一致。
-        const [admin, groupsRec, hostPairs, keysRec, credsRec, snipRec, knownPairs] = await Promise.all([
+        const [admin, groupsRec, hostItems, keysRec, credsRec, snipRec, knownPairs] = await Promise.all([
             auth.getAdmin(env),
             getJSON(env, 'sys/groups'),
-            listJSON(env, 'hosts/'),
+            listDigest(env, 'hosts/', publicHost),
             getJSON(env, 'sys/keys'),
             getJSON(env, 'sys/creds'),
             getJSON(env, 'sys/snippets'),
-            listJSON(env, 'known/'),
+            listDigest(env, 'known/'),
         ]);
-        const hosts = hostPairs.map((p) => publicHost(p.rec));
+        const hosts = hostItems.map((it) => it.data).filter(Boolean);
         hosts.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || (a.name || '').localeCompare(b.name || ''));
-        const known = knownPairs.map((p) => ({ key: p.key, ...p.rec }));
+        const known = knownPairs.map((it) => ({ key: it.key, ...it.data }));
         known.sort((a, b) => String(a.host).localeCompare(String(b.host)));
         return json({
             hosts,
-            groups: deriveGroups(groupsRec, hostPairs),
+            groups: deriveGroups(groupsRec, hostItems),
             keys: ((keysRec && keysRec.keys) || []).map(publicKeyMeta),
             creds: ((credsRec && credsRec.creds) || []).map(publicCredMeta),
             snippets: (snipRec && snipRec.snippets) || [],
@@ -646,7 +658,7 @@ async function handleApi(request, env, url) {
         auth.invalidateMasterKeyCache();
         const oldHosts = await list(env, 'hosts/');
         await delAll(env, oldHosts.map((o) => o.key));
-        await putJSONAll(env, payload.hosts.map((h) => ({ key: 'hosts/' + h.id, rec: h })));
+        await putHosts(env, payload.hosts.map((h) => ({ key: 'hosts/' + h.id, rec: h })));
         // 四个 sys 记录互相独立，并行写（各写各的 key，save* 内部的读-改-写不冲突）
         await Promise.all([
             saveKeys(env, payload.keys),
@@ -700,20 +712,20 @@ async function handleApi(request, env, url) {
 
     if (path === '/api/groups') {
         if (method === 'GET') {
-            // sys/groups 只读一次：列表和 version 用同一份记录
-            const groupRec = await getJSON(env, 'sys/groups');
-            return json({ groups: await listGroups(env, groupRec), version: versionOf(groupRec) });
+            // sys/groups 和主机投影互相独立，一起发；两次读只花一次往返
+            const [groupRec, hostItems] = await Promise.all([getJSON(env, 'sys/groups'), listDigest(env, 'hosts/', publicHost)]);
+            return json({ groups: deriveGroups(groupRec, hostItems), version: versionOf(groupRec) });
         }
         if (method === 'POST') {
             const body = await readJSON(request);
-            const groupRec = await getJSON(env, 'sys/groups');
+            const [groupRec, hostItems] = await Promise.all([getJSON(env, 'sys/groups'), listDigest(env, 'hosts/', publicHost)]);
             const conflict = checkExpectedVersion(body, groupRec);
             if (conflict) return conflict;
             // stored / groups 都从上面这一次读里派生，不再各读一次 sys/groups
             const stored = groupRec && Array.isArray(groupRec.groups)
                 ? groupRec.groups.filter((g) => typeof g === 'string' && g.trim())
                 : [];
-            const groups = await listGroups(env, groupRec);
+            const groups = deriveGroups(groupRec, hostItems);
             const op = String(body.op || '');
             if (op === 'add') {
                 const name = cleanGroupName(body.name);
@@ -722,7 +734,7 @@ async function handleApi(request, env, url) {
                     return json({ error: 'too_many', message: `分组数量已达上限（${MAX_GROUPS} 个）` }, 409);
                 }
                 stored.push(name);
-                await saveGroups(env, stored);
+                await saveGroups(env, stored, groupRec);
                 // groups 已经是 stored + 主机上的分组的并集，直接加进去就是写入后的结果，
                 // 不必再 listJSON(hosts/) 一遍（100 台主机时那是一次几百毫秒的全扫）
                 return json({ groups: groups.includes(name) ? groups : groups.concat(name), updated: 0 });
@@ -734,7 +746,7 @@ async function handleApi(request, env, url) {
                 if (to !== from && groups.includes(to)) return json({ error: 'dup', message: '同名分组已存在' }, 409);
                 const next = stored.filter((g) => g !== from);
                 if (!next.includes(to)) next.push(to);
-                await saveGroups(env, next);
+                await saveGroups(env, next, groupRec);
                 const updated = await retagHosts(env, from, to);
                 const renamed = [];
                 for (const g of groups.map((g) => (g === from ? to : g))) {
@@ -745,7 +757,7 @@ async function handleApi(request, env, url) {
             if (op === 'remove') {
                 const name = String(body.name || '').trim();
                 if (!groups.includes(name)) return json({ error: 'not_found', message: '分组不存在' }, 404);
-                await saveGroups(env, stored.filter((g) => g !== name));
+                await saveGroups(env, stored.filter((g) => g !== name), groupRec);
                 const moved = await retagHosts(env, name, '');
                 return json({ groups: groups.filter((g) => g !== name), moved });
             }
@@ -796,7 +808,7 @@ async function handleApi(request, env, url) {
                 updatedAt: Date.now(),
             };
             const next = entry ? keys.map((k) => (k.id === rec.id ? rec : k)) : keys.concat(rec);
-            await saveKeys(env, next);
+            await saveKeys(env, next, keysRec);
             return json({ key: publicKeyMeta(rec) });
         }
     }
@@ -804,12 +816,13 @@ async function handleApi(request, env, url) {
     if (path.startsWith('/api/keys/') && method === 'DELETE') {
         const id = path.slice('/api/keys/'.length);
         if (!/^[a-zA-Z0-9]+$/.test(id)) return json({ error: 'bad_id', message: '无效的密钥 ID' }, 400);
-        // 密钥库和主机列表互相独立，并行读
-        const [keys, pairs] = await Promise.all([storedKeys(env), listJSON(env, 'hosts/')]);
+        // 密钥库和主机列表互相独立，并行读；这里只数「有没有主机在用」，用投影就够
+        const [keysRec, hostItems] = await Promise.all([getJSON(env, 'sys/keys'), listDigest(env, 'hosts/', publicHost)]);
+        const keys = keysRec && Array.isArray(keysRec.keys) ? keysRec.keys : [];
         if (!keys.some((k) => k.id === id)) return json({ error: 'not_found', message: '密钥不存在' }, 404);
-        const used = pairs.filter((p) => p.rec.keyId === id).length;
+        const used = hostItems.filter((it) => it.data && it.data.keyId === id).length;
         if (used) return json({ error: 'in_use', message: `该密钥正被 ${used} 台主机使用，请先改用其他凭据` }, 409);
-        await saveKeys(env, keys.filter((k) => k.id !== id));
+        await saveKeys(env, keys.filter((k) => k.id !== id), keysRec);
         return json({ ok: true });
     }
 
@@ -846,7 +859,7 @@ async function handleApi(request, env, url) {
                 updatedAt: Date.now(),
             };
             const next = entry ? creds.map((c) => (c.id === rec.id ? rec : c)) : creds.concat(rec);
-            await saveCreds(env, next);
+            await saveCreds(env, next, credsRec);
             // hosts keep a denormalised username for list rendering
             if (entry && entry.username !== username) {
                 const pairs = await listJSON(env, 'hosts/');
@@ -858,7 +871,7 @@ async function handleApi(request, env, url) {
                         changed.push({ key, rec: host });
                     }
                 }
-                await putJSONAll(env, changed);
+                await putHosts(env, changed);
             }
             return json({ cred: publicCredMeta(rec) });
         }
@@ -867,19 +880,20 @@ async function handleApi(request, env, url) {
     if (path.startsWith('/api/creds/') && method === 'DELETE') {
         const id = path.slice('/api/creds/'.length);
         if (!/^[a-zA-Z0-9]+$/.test(id)) return json({ error: 'bad_id', message: '无效的账号 ID' }, 400);
-        // 同上：账号库和主机列表并行读
-        const [creds, pairs] = await Promise.all([storedCreds(env), listJSON(env, 'hosts/')]);
+        // 同上：账号库和主机列表并行读，只数引用数，用投影就够
+        const [credsRec, hostItems] = await Promise.all([getJSON(env, 'sys/creds'), listDigest(env, 'hosts/', publicHost)]);
+        const creds = credsRec && Array.isArray(credsRec.creds) ? credsRec.creds : [];
         if (!creds.some((c) => c.id === id)) return json({ error: 'not_found', message: '常用账号不存在' }, 404);
-        const used = pairs.filter((p) => p.rec.credId === id).length;
+        const used = hostItems.filter((it) => it.data && it.data.credId === id).length;
         if (used) return json({ error: 'in_use', message: `该账号正被 ${used} 台主机使用，请先改用其他凭据` }, 409);
-        await saveCreds(env, creds.filter((c) => c.id !== id));
+        await saveCreds(env, creds.filter((c) => c.id !== id), credsRec);
         return json({ ok: true });
     }
 
     if (path === '/api/hosts') {
         if (method === 'GET') {
-            // list 之后并发回读（分批 24 个），串行 100 台主机要挂好几秒
-            const hosts = (await listJSON(env, 'hosts/')).map((p) => publicHost(p.rec));
+            // 列表页只用投影：一次 list 带 customMetadata 就够，不再逐条 GET
+            const hosts = (await listDigest(env, 'hosts/', publicHost)).map((it) => it.data).filter(Boolean);
             hosts.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || (a.name || '').localeCompare(b.name || ''));
             return json({ hosts });
         }
@@ -944,7 +958,7 @@ async function handleApi(request, env, url) {
                     rec.keyId = existing.keyId;
                 }
             }
-            await putJSON(env, 'hosts/' + id, rec);
+            await hostPut(env, 'hosts/' + id, rec);
             return json({ host: publicHost(rec) });
         }
     }
@@ -979,14 +993,14 @@ async function handleApi(request, env, url) {
                     command: String(s.command).slice(0, 2000),
                     group: cleanSnippetGroup(s.group),
                 }));
-            await saveSnippets(env, clean);
+            await saveSnippets(env, clean, snipRec);
             return json({ snippets: clean });
         }
     }
 
     if (path === '/api/known') {
         if (method === 'GET') {
-            const items = (await listJSON(env, 'known/')).map((p) => ({ key: p.key, ...p.rec }));
+            const items = (await listDigest(env, 'known/')).map((it) => ({ key: it.key, ...it.data }));
             items.sort((a, b) => String(a.host).localeCompare(String(b.host)));
             return json({ known: items });
         }

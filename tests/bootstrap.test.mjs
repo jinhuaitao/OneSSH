@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import worker from '../src/worker.js';
 import { MemoryBucket, makeEnv, call, cookieFrom, ADMIN, SETUP_TOKEN } from './helpers.mjs';
-import { putJSON, putJSONAll, list, listLimited, listJSON } from '../src/store.js';
+import { putJSON, putJSONAll, list, listLimited, listJSON, listDigest, digestMeta } from '../src/store.js';
 import { encryptSecret, decryptSecret, invalidateMasterKeyCache, cachedMasterKeyFingerprint } from '../src/auth.js';
 
 const PW = ADMIN.password;
@@ -203,4 +203,61 @@ test('listLimited：只取到上限就停，不全扫', async () => {
     assert.equal(limited.length, 11, '只要 limit 条就停');
     assert.equal((await listLimited(env, 'conn/', 100)).length, 60, 'limit 大于总量时返回全部');
     assert.equal((await listLimited(env, 'conn/', 0)).length, 0);
+});
+
+/* ------------------------------------------- 列表页投影（customMetadata） */
+
+test('digestMeta：超长/中文按 UTF-8 字节判上限，超了就退化成不写摘要', () => {
+    assert.deepEqual(digestMeta({ a: 1 }), { d: '{"v":1,"d":{"a":1}}' });
+    assert.equal(digestMeta(null), undefined);
+    assert.equal(digestMeta(undefined), undefined);
+    // 循环引用：不能抛，只能放弃写摘要
+    const cyc = {};
+    cyc.self = cyc;
+    assert.equal(digestMeta(cyc), undefined);
+    // 1600 个中文字 = 4800 字节 > 1800，必须放弃（否则 R2 put 直接失败）
+    assert.equal(digestMeta({ note: '东'.repeat(1600) }), undefined);
+    // 边界：刚好放得下
+    const ok = digestMeta({ note: 'a'.repeat(1700) });
+    assert.ok(ok && ok.d.length > 1700);
+    // 版本号不对的摘要 = 没有摘要（投影加字段后老摘要必须失效）
+    assert.equal(digestMeta({ a: 1 }).d.includes('"v":1'), true);
+});
+
+test('listDigest：有摘要时 0 次 GET，缺摘要时回退读正文并套投影', async () => {
+    const env = makeEnv();
+    const rec = { id: 'h1', name: 'a', host: '203.0.113.1', group: 'prod', secretEnc: 'v1:x:y' };
+    await putJSON(env, 'hosts/h1', rec, digestMeta({ id: 'h1', name: 'a', host: '203.0.113.1', group: 'prod' }));
+    await putJSON(env, 'hosts/h2', { id: 'h2', name: 'b', host: '203.0.113.2', group: 'dev', secretEnc: 'v1:x:y' });
+
+    // 统计 GET
+    let gets = 0;
+    const bucket = env.BUCKET;
+    const rawGet = bucket.get.bind(bucket);
+    bucket.get = (k) => { gets++; return rawGet(k); };
+
+    const project = (r) => ({ id: r.id, name: r.name, host: r.host, group: r.group });
+    const items = await listDigest(env, 'hosts/', project);
+    assert.equal(items.length, 2);
+    assert.equal(gets, 1, '只有缺摘要的那条需要回读正文');
+    assert.deepEqual(items[0].data, { id: 'h1', name: 'a', host: '203.0.113.1', group: 'prod' });
+    assert.deepEqual(items[1].data, { id: 'h2', name: 'b', host: '203.0.113.2', group: 'dev' });
+    // 回退路径也绝不能把密文带出去
+    assert.equal(items[1].data.secretEnc, undefined);
+});
+
+test('listDigest：摘要损坏（非法 JSON）时回退读正文，不抛错', async () => {
+    const env = makeEnv();
+    await putJSON(env, 'hosts/h1', { id: 'h1', name: 'a', host: '203.0.113.1' }, { d: '{not json' });
+    const items = await listDigest(env, 'hosts/', (r) => ({ id: r.id, name: r.name }));
+    assert.equal(items.length, 1);
+    assert.equal(items[0].data.id, 'h1');
+});
+
+test('listDigest：摘要版本过旧时回退读正文（投影加字段不会静默丢字段）', async () => {
+    const env = makeEnv();
+    await putJSON(env, 'hosts/h1', { id: 'h1', name: 'a', host: '203.0.113.1', group: 'prod' }, { d: '{"v":0,"d":{"id":"h1","name":"OLD"}}' });
+    const items = await listDigest(env, 'hosts/', (r) => ({ id: r.id, name: r.name, group: r.group }));
+    assert.equal(items.length, 1);
+    assert.deepEqual(items[0].data, { id: 'h1', name: 'a', group: 'prod' }, '必须用正文重新投影，而不是拿旧摘要');
 });

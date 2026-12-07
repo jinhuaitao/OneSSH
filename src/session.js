@@ -3,7 +3,7 @@ import { connect } from 'cloudflare:sockets';
 import { SSHClient } from './ssh/client.js';
 import { curve25519Keypair } from './ssh/crypto.js';
 import { SFTPClient, OPEN, b64encode, b64decode, isDirMode, isLinkMode, modeString, tempName } from './ssh/sftp.js';
-import { getJSON, putJSON, putBytes, list, del } from './store.js';
+import { getJSON, putJSON, putBytes, list, del, digestMeta } from './store.js';
 import { decryptSecret, randomHex, encryptBytes } from './auth.js';
 import { normalizeHost, isPublicHost } from './hostaddr.js';
 
@@ -760,14 +760,17 @@ export class Terminal {
             signatureError: info.signatureError || null,
         }, 'hostkey');
         if (accepted) {
-            await putJSON(this.env, key, {
+            const rec = {
                 host,
                 port,
                 type: info.type,
                 fingerprint: info.fingerprint,
                 addedAt: Date.now(),
                 addedBy: this.user,
-            });
+            };
+            // 顺手把投影写进 customMetadata：信任列表页一次 list 就能全拿到，
+            // 不必对每条 known/ 记录各发一次 GET
+            await putJSON(this.env, key, rec, digestMeta(rec));
             this.send({ t: 'toast', message: '已将该主机密钥保存到信任列表' });
         }
         return accepted;

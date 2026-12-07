@@ -39,10 +39,23 @@ npm install
 node tools/bench-handshake.mjs --delay=50 --rounds=5
 ```
 
-启动与 R2 也做了并行化：前端启动改走一次 `GET /api/bootstrap`（主机/分组/密钥库/常用账号/片段/已知主机一次返回，失败回退逐个接口）；R2 `list` 按上限 1000 条翻页（原来 500），`listJSON` 边翻页边并发回读（读与下一页 list 重叠），批量并发从 24 提到 50；分组增改删不再为了构造响应重复全扫主机。模拟 R2（每操作 20ms 延迟、10 条/页、100 台主机）下 bootstrap 约 336ms → 256ms、`listJSON(hosts)` 约 315ms → 232ms、新增分组约 798ms → 320ms；真实 R2 每页可达 1000 条，100 台主机通常只需 1 次 list 往返。主密钥缓存 60 秒 TTL（轮换/导入时显式失效）；连接预算改有界扫描。可自行复测：
+启动与 R2 也做了并行化：前端启动改走一次 `GET /api/bootstrap`（主机/分组/密钥库/常用账号/片段/已知主机一次返回，失败回退逐个接口）；R2 `list` 按上限 1000 条翻页（原来 500），`listJSON` 边翻页边并发回读（读与下一页 list 重叠），批量并发从 24 提到 50；分组增改删不再为了构造响应重复全扫主机。模拟 R2（每操作 20ms 延迟、10 条/页、100 台主机）下 bootstrap 约 336ms → 256ms、`listJSON(hosts)` 约 315ms → 232ms、新增分组约 798ms → 320ms；真实 R2 每页可达 1000 条，100 台主机通常只需 1 次 list 往返。
+
+**列表页不再逐条回读正文**：主机 / 已知主机写入时，顺手把「列表页要的那份投影」（`publicHost` 的结果，不含任何密文）压进 R2 的 `customMetadata`，列表用 `list({ include: ['customMetadata'] })` 一次拿全。100 台主机的首屏从 `1 次 list + 100 次 GET`（101 个子请求）变成 **1 次 list（1 个子请求）**，也就顺带摘掉了免费计划「每请求 50 子请求」的天花板。摘要和正文在同一个 `put` 里落盘，不会各写一半；摘要带结构版本号，老对象/旧版本/损坏的摘要一律回退成读正文，读到的内容永远是对的，下次编辑保存自动补上。同一份数据（100 台主机）实测：
+
+| 场景 | 改前 | 改后 | R2 子请求 |
+| :--- | ---: | ---: | ---: |
+| `listJSON(hosts)`（旧读法） | 43ms | — | 101 |
+| `listDigest(hosts)`（新读法） | — | 21ms | **1** |
+| `GET /api/hosts` | ~80ms | 43ms | 101 → **2** |
+| `GET /api/bootstrap` | ~80ms | 44ms | 18 → **8** |
+| `GET /api/groups` | ~100ms | 43ms | 61 → **3** |
+| `POST /api/groups`（新增） | ~140ms | 66ms | 63 → **4** |
+
+（每操作 20ms 延迟、100 条/页——即真实 R2 下 100 台主机一页装完的情形。）另外几个写接口不再「读完再读一遍」：`saveGroups/saveKeys/saveCreds/saveSnippets` 直接复用调用方刚读到的那份记录，每次写少一次 R2 往返。主密钥缓存 60 秒 TTL（轮换/导入时显式失效）；连接预算改有界扫描。可自行复测（`--page-size=10` 可模拟最坏分页）：
 
 ```bash
-node --import ./tests/register.mjs tools/bench-r2.mjs
+node --import ./tests/register.mjs tools/bench-r2.mjs --page-size=100
 ```
 
 SFTP 分块按实测调过：`READ_CHUNK` 256K、`WRITE_CHUNK` 128K、并发保持 4（10MB 上传在 10ms 延迟下从约 3.6s 降到约 1.9s；0 延迟下载反而略慢于 128K，属噪声/重组开销，见 `OneSSH-perf-SUMMARY.md`）。可自行复测：
