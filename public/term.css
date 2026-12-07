@@ -408,6 +408,15 @@
     background: #f03d08;
     color: #fff;
 }
+/* 长按浮动菜单：和浏览器右键菜单一样直接可点 */
+.press-menu {
+    gap: 2px;
+    padding: 4px;
+}
+.press-menu button {
+    padding: 9px 11px;
+    font-size: 13px;
+}
 
 /* -------------------------------------------------------------- key bar */
 

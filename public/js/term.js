@@ -1,7 +1,7 @@
 /* Terminal view: tabs, panes, websocket sessions, live host metrics, key bar. */
 
 import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText } from './ui.js';
-import { shouldBlockPullToRefresh } from './touch-select.js';
+import { shouldBlockPullToRefresh, wordRange, joinLines } from './touch-select.js';
 
 const THEME = {
     background: '#070910',
@@ -92,7 +92,7 @@ const SHORTCUTS = [
     ['Ctrl + Shift + R', '重新连接当前会话'],
     ['Alt + 数字', '切换到第 N 个标签'],
     ['Ctrl + Shift + W', '关闭当前会话'],
-    ['触屏长按 / 桌面右键', '浏览器原生菜单：选择、复制等'],
+    ['触屏长按', '浮动菜单：复制 / 全选 / 粘贴'],
 ];
 
 export function createTerminalView(cfg) {
@@ -417,6 +417,123 @@ export function createTerminalView(cfg) {
 
     /* --------------------------------------------- native long-press menu */
 
+    // xterm 的 DOM 行会随时重绘，浏览器原生长选出来的文本经常被冲掉，
+    // 系统菜单在很多移动浏览器里干脆不弹。这里在长按时给一个和浏览器
+    // 右键菜单同款的浮动菜单：复制 / 全选 / 粘贴 / 取消。
+    let pressMenu = null;
+    let pressSession = null;
+    let pressOutside = null;
+    let pressKey = null;
+
+    function hidePressMenu(clearSelection) {
+        if (pressOutside) {
+            document.removeEventListener('pointerdown', pressOutside, true);
+            document.removeEventListener('touchstart', pressOutside, true);
+            document.removeEventListener('mousedown', pressOutside, true);
+        }
+        if (pressKey) document.removeEventListener('keydown', pressKey, true);
+        pressOutside = null;
+        pressKey = null;
+        if (pressMenu) pressMenu.remove();
+        pressMenu = null;
+        if (clearSelection && pressSession) {
+            try {
+                pressSession.term.clearSelection();
+            } catch (_) {}
+        }
+        pressSession = null;
+    }
+
+    function pickAt(s, x, y) {
+        const screen = s.term.element && s.term.element.querySelector('.xterm-screen');
+        if (!screen) return null;
+        const r = screen.getBoundingClientRect();
+        const cols = s.term.cols || 1;
+        const rows = s.term.rows || 1;
+        const col = Math.max(0, Math.min(cols - 1, Math.floor((x - r.left) / (r.width / cols))));
+        const vrow = Math.max(0, Math.min(rows - 1, Math.floor((y - r.top) / (r.height / rows))));
+        const buf = s.term.buffer.active;
+        const line = buf.getLine(buf.viewportY + vrow);
+        const text = line ? line.translateToString(true) : '';
+        const wr = wordRange(text, col);
+        if (wr && wr.to > wr.from) {
+            return { text: text.slice(wr.from, wr.to + 1), from: wr.from, to: wr.to, vrow };
+        }
+        const trimmed = text.trimEnd();
+        return trimmed ? { text: trimmed, from: 0, to: trimmed.length - 1, vrow } : null;
+    }
+
+    function allBufferText(s) {
+        const buf = s.term.buffer.active;
+        const parts = [];
+        for (let i = 0; i < buf.length; i++) {
+            const line = buf.getLine(i);
+            parts.push({ text: line ? line.translateToString(true) : '', wrapped: !!(line && line.isWrapped) });
+        }
+        return joinLines(parts).replace(/[\s\u00a0]+$/, '');
+    }
+
+    function showPressMenu(s, x, y) {
+        hidePressMenu();
+        const picked = pickAt(s, x, y);
+        pressSession = s;
+        if (picked) {
+            try {
+                s.term.select(picked.from, picked.vrow, picked.to, picked.vrow);
+            } catch (_) {}
+        }
+        const copy = async (text, msg) => {
+            hidePressMenu(true);
+            if (!text) {
+                toast('没有选中内容', 'err');
+                return;
+            }
+            try {
+                await copyText(text);
+                toast(msg);
+            } catch (_) {
+                toast('复制失败', 'err');
+            }
+        };
+        const mk = (label, fn, primary) =>
+            el('button', { type: 'button', class: primary ? 'primary' : '', text: label, onclick: (ev) => { ev.stopPropagation(); fn(); } });
+        pressMenu = el('div', { class: 'sel-bar on press-menu', role: 'menu' }, [
+            mk('复制', () => copy((window.getSelection() || {}).toString() || (picked && picked.text) || '', '已复制'), true),
+            mk('全选', () => copy(allBufferText(s), '已复制全部输出'), false),
+            mk('粘贴', async () => {
+                hidePressMenu(true);
+                try {
+                    const text = await navigator.clipboard.readText();
+                    if (text) await pasteInto(s, text);
+                } catch (_) {
+                    toast('浏览器拒绝了剪贴板读取，请用 Ctrl+Shift+V', 'err');
+                }
+            }, false),
+            mk('取消', () => hidePressMenu(true), false),
+        ]);
+        const body = $('.term-body');
+        if (!body) return;
+        body.appendChild(pressMenu);
+        const box = body.getBoundingClientRect();
+        const w = pressMenu.offsetWidth || 260;
+        const h = pressMenu.offsetHeight || 40;
+        pressMenu.style.left = Math.max(8, Math.min(box.width - w - 8, x - box.left - w / 2)) + 'px';
+        pressMenu.style.top = Math.max(8, Math.min(box.height - h - 8, y - box.top - h - 12)) + 'px';
+        setTimeout(() => {
+            pressOutside = (ev) => {
+                if (pressMenu && ev.target && pressMenu.contains(ev.target)) return;
+                hidePressMenu(true);
+            };
+            pressKey = (ev) => {
+                if (ev.key === 'Escape') hidePressMenu(true);
+            };
+            document.addEventListener('pointerdown', pressOutside, true);
+            document.addEventListener('touchstart', pressOutside, true);
+            document.addEventListener('mousedown', pressOutside, true);
+            document.addEventListener('keydown', pressKey, true);
+        }, 0);
+    }
+
     // xterm 在 mousedown 上无条件 preventDefault()（为了保住 textarea 焦点），
     // 触屏长按结束后浏览器合成的那次 mousedown 也会走它 —— 系统「选择 / 拷贝」
     // 菜单因此弹不出来。这里只把长按后的那一次合成 mousedown 挡在 xterm 之外，
@@ -441,7 +558,11 @@ export function createTerminalView(cfg) {
                 press = { id: t.identifier, x: t.clientX, y: t.clientY, timer: 0 };
                 const p = press;
                 p.timer = setTimeout(() => {
-                    if (press === p) suppressUntil = Date.now() + 1200;
+                    if (press !== p) return;
+                    const s = active();
+                    if (!s) return;
+                    suppressUntil = Date.now() + 1200;
+                    showPressMenu(s, p.x, p.y);
                 }, 420);
             },
             { capture: true, passive: true }
@@ -475,6 +596,14 @@ export function createTerminalView(cfg) {
                 suppressUntil = 0;
             },
             { capture: true, passive: true }
+        );
+        // 自定义菜单打开时别再叠一个系统菜单
+        document.addEventListener(
+            'contextmenu',
+            (ev) => {
+                if (pressMenu && inPane(ev.clientX, ev.clientY)) ev.preventDefault();
+            },
+            { capture: true, passive: false }
         );
     }
 
