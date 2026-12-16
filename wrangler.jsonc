@@ -9,6 +9,13 @@
     "observability": {
         "enabled": true
     },
+    // AI 助手（可选）：API_URL 与 MODEL 可以写在这里，API_KEY 属于密钥，请用命令行保存：
+    //   npx wrangler secret put API_KEY
+    // API_URL 填 OpenAI 兼容接口地址，例如 https://api.openai.com/v1（或完整 .../chat/completions）
+    // "vars": {
+    //     "API_URL": "https://api.openai.com/v1",
+    //     "MODEL": "gpt-4o-mini"
+    // },
     "upload_source_maps": true,
     "r2_buckets": [
         {

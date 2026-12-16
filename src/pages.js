@@ -23,6 +23,7 @@ const ICONS = {
     eye: '<path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
     eyeoff: '<path d="M4 4l16 16"/><path d="M9.9 5.3A9.4 9.4 0 0 1 12 5.2c6 0 9.5 6.8 9.5 6.8a17 17 0 0 1-2.9 3.8M6.3 6.9A16.3 16.3 0 0 0 2.5 12s3.5 6.8 9.5 6.8a9.4 9.4 0 0 0 3.6-.7"/>',
     search: '<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 4.5 4.5"/>',
+    ai: '<path d="M12 3.5l1.7 4.8 4.8 1.7-4.8 1.7L12 16.5l-1.7-4.8L5.5 10l4.8-1.7z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>',
 };
 
 function icon(name, size) {
@@ -264,6 +265,7 @@ export function renderShell() {
     </div>
     <div class="hb-stats" id="hb-stats"></div>
     <div class="hb-actions">
+      <button class="tbtn ghost" id="btn-ai" title="AI 助手：自动识别系统并执行命令">${icon('ai', 15)}<span>AI</span></button>
       <button class="tbtn ghost" id="btn-files">${icon('folder', 15)}<span>文件</span></button>
       <button class="tbtn ghost" id="btn-snippets">${icon('code', 15)}<span>代码片段</span></button>
       <button class="tbtn ghost" id="btn-dup" title="新开一个会话">${icon('plus', 15)}</button>
@@ -275,6 +277,28 @@ export function renderShell() {
 
   <div class="term-body">
     <div class="panes" id="panes"></div>
+    <aside class="ai-panel" id="ai-panel" hidden aria-label="AI 助手">
+      <div class="ai-head">
+        <div class="ai-title">${icon('ai', 15)}<b>AI 助手</b><span class="ai-model" id="ai-model"></span></div>
+        <div class="ai-head-actions">
+          <button class="ai-icon-btn" id="ai-clear" type="button" title="清空对话">清空</button>
+          <button class="ai-icon-btn" id="ai-close" type="button" title="关闭" aria-label="关闭 AI 助手">${icon('close', 14)}</button>
+        </div>
+      </div>
+      <div class="ai-env">
+        <span class="ai-os" id="ai-os">正在识别系统…</span>
+        <span class="ai-env-hint" id="ai-env-hint"></span>
+      </div>
+      <div class="ai-messages" id="ai-messages"></div>
+      <form class="ai-composer" id="ai-form" autocomplete="off">
+        <textarea id="ai-input" rows="2" placeholder="用自然语言描述需求，例如：安装 nginx" spellcheck="false"></textarea>
+        <div class="ai-composer-foot">
+          <label class="ai-opt" title="低/中风险命令自动发送到终端执行；高风险命令必须手动确认"><input type="checkbox" id="ai-auto" checked> 自动执行</label>
+          <label class="ai-opt" title="勾选后会把终端最近约 2000 字输出一起发给 AI 作为排查上下文"><input type="checkbox" id="ai-include-output"> 附带终端输出</label>
+          <button class="ai-send" id="ai-send" type="submit">发送</button>
+        </div>
+      </form>
+    </aside>
   </div>
 
   <footer class="term-keys">

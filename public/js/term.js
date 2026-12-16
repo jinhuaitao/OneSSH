@@ -1,7 +1,16 @@
 /* Terminal view: tabs, panes, websocket sessions, live host metrics, key bar. */
 
-import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText } from './ui.js';
+import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText, api } from './ui.js';
 import { shouldBlockPullToRefresh, wordRange, joinLines, selectionRows, selectionRange } from './touch-select.js';
+
+// 与 src/session.js 的 OS_DETECT_CMD 保持一致：一次 exec 拿到系统、发行版、是否 root 与包管理器
+const OS_DETECT_CMD =
+    'uname -s 2>/dev/null; uname -r 2>/dev/null; uname -m 2>/dev/null; ' +
+    'grep -E "^(PRETTY_NAME|VERSION_ID|ID|ID_LIKE)=" /etc/os-release 2>/dev/null | head -4; ' +
+    'echo "@@UID $(id -u 2>/dev/null)"; ' +
+    'echo "@@PKG $(for p in apt-get dnf yum apk pacman zypper; do command -v $p >/dev/null 2>&1 && printf \'%s \' "$p"; done)"';
+
+const AI_SUGGESTIONS = ['安装 nginx', '查看磁盘占用', '查看系统信息', '更新系统软件包'];
 
 const THEME = {
     background: '#070910',
@@ -106,6 +115,9 @@ export function createTerminalView(cfg) {
         seq: 0,
         ctrl: false,
         alt: false,
+        aiOpen: false,
+        aiStatus: null,
+        aiSeq: 0,
     };
     let bound = false;
     // 当前挂在 #hb-stats 里的是哪个会话的监控 DOM
@@ -775,6 +787,566 @@ export function createTerminalView(cfg) {
         );
     }
 
+    /* ------------------------------------------------------------- AI 助手 */
+
+    // 远程一次性命令：走独立 SSH exec 通道，不污染交互式 shell 的屏幕内容
+    function execOnSession(s, cmd, timeoutMs) {
+        return new Promise((resolve, reject) => {
+            if (!s || !s.ws || s.ws.readyState !== 1) {
+                reject(new Error('会话尚未就绪'));
+                return;
+            }
+            if (s.status !== 'ready') {
+                reject(new Error('SSH 会话尚未就绪'));
+                return;
+            }
+            const id = 'x' + ++s.execSeq;
+            const ms = timeoutMs || 8000;
+            const timer = setTimeout(() => {
+                s.execPending.delete(id);
+                reject(new Error('远程命令执行超时'));
+            }, ms + 2000);
+            s.execPending.set(id, {
+                resolve: (v) => {
+                    clearTimeout(timer);
+                    s.execPending.delete(id);
+                    resolve(v);
+                },
+                reject: (e) => {
+                    clearTimeout(timer);
+                    s.execPending.delete(id);
+                    reject(e);
+                },
+            });
+            if (!send(s, { t: 'exec', id, cmd, timeout: ms })) {
+                clearTimeout(timer);
+                s.execPending.delete(id);
+                reject(new Error('会话已断开'));
+            }
+        });
+    }
+
+    // 解析 OS_DETECT_CMD 输出（与 src/session.js 的 parseOsInfo 同构）
+    function parseOsOutput(stdout, base) {
+        const text = String(stdout || '').replace(/\r/g, '');
+        const lines = text.split('\n').map((l) => l.trim());
+        const head = lines.filter((l) => l && !l.startsWith('@@') && !/^[A-Z_]+=/.test(l));
+        const pick = (key) => {
+            const raw = (text.match(new RegExp('^' + key + '=(.*)$', 'm')) || [])[1] || '';
+            return raw.trim().replace(/^["']|["']$/g, '').trim();
+        };
+        const uid = (text.match(/^@@UID\s+(\d+)\s*$/m) || [])[1];
+        const pkgRaw = (text.match(/^@@PKG\s*(.*)$/m) || [])[1] || '';
+        const pkgs = pkgRaw.trim().split(/\s+/).filter(Boolean);
+        const out = Object.assign({}, base || {});
+        if (head[0]) out.system = head[0];
+        if (head[1]) out.release = head[1];
+        if (head[2]) out.arch = head[2];
+        const pretty = pick('PRETTY_NAME');
+        if (pretty) out.pretty = pretty;
+        const id = pick('ID').toLowerCase();
+        if (id) out.id = id;
+        const idLike = pick('ID_LIKE');
+        if (idLike) out.idLike = idLike;
+        const versionId = pick('VERSION_ID');
+        if (versionId) out.versionId = versionId;
+        if (uid != null) out.isRoot = uid === '0';
+        if (pkgs.length) {
+            out.pkgs = pkgs;
+            out.pkgManager = pkgs[0];
+        } else if (out.pkgManager == null) {
+            out.pkgManager = '';
+        }
+        return out;
+    }
+
+    // 确保当前会话的系统信息已就绪：优先用服务端监控推送的 os，缺字段时补一次探测
+    function ensureOs(s) {
+        if (!s) return Promise.resolve({});
+        if (s.os && Object.prototype.hasOwnProperty.call(s.os, 'pkgManager')) return Promise.resolve(s.os);
+        if (s.ai.osPromise) return s.ai.osPromise;
+        s.ai.osPromise = execOnSession(s, OS_DETECT_CMD, 6000)
+            .then((res) => {
+                const info = parseOsOutput(res.stdout, s.os || {});
+                s.os = info;
+                if (s.id === state.activeId) renderHostbar();
+                updateAiEnv();
+                return info;
+            })
+            .catch(() => s.os || {})
+            .finally(() => {
+                s.ai.osPromise = null;
+            });
+        return s.ai.osPromise;
+    }
+
+    function aiOsContext(os) {
+        const o = os || {};
+        return {
+            system: o.system || '',
+            release: o.release || '',
+            arch: o.arch || '',
+            pretty: o.pretty || '',
+            id: o.id || '',
+            idLike: o.idLike || '',
+            versionId: o.versionId || '',
+            pkgManager: o.pkgManager || '',
+            pkgs: Array.isArray(o.pkgs) ? o.pkgs : [],
+            isRoot: !!o.isRoot,
+        };
+    }
+
+    // 会话断开/重连时清掉所有等待中的 exec 与命令完成标记
+    function failAi(s, reason) {
+        if (!s) return;
+        if (s.ai && s.ai.watch) {
+            const w = s.ai.watch;
+            s.ai.watch = null;
+            clearTimeout(w.timer);
+            w.reject(new Error(reason || '会话已断开'));
+        }
+        if (s.execPending && s.execPending.size) {
+            for (const p of Array.from(s.execPending.values())) p.reject(new Error(reason || '会话已断开'));
+            s.execPending.clear();
+        }
+    }
+
+    /**
+     * 把服务端输出喂给 xterm；执行 AI 命令时拦截隐藏标记
+     * （ESC ] 9999 ; AI<token> ; <exit code> BEL），解析退出码且不把标记写到屏幕上。
+     * 用逐字节 latin1 扫描 ASCII 标记，避免 UTF-8 多字节字符跨分片时被破坏。
+     */
+    function feedOutput(s, u8) {
+        const watch = s.ai.watch;
+        if (!watch) {
+            s.term.write(u8);
+            return;
+        }
+        const prev = s.ai.carry && s.ai.carry.length ? s.ai.carry : null;
+        let buf = u8;
+        if (prev) {
+            buf = new Uint8Array(prev.length + u8.length);
+            buf.set(prev, 0);
+            buf.set(u8, prev.length);
+        }
+        s.ai.carry = new Uint8Array(0);
+        let str = '';
+        for (let i = 0; i < buf.length; i++) str += String.fromCharCode(buf[i]);
+        const re = /\x1b\]9999;AI([A-Za-z0-9_]+);(\d+)\x07|printf "\\033\]9999;AI[A-Za-z0-9_]+;%s\\007" "\$\?"/g;
+        const pieces = [];
+        let last = 0;
+        let m;
+        while ((m = re.exec(str))) {
+            if (m.index > last) pieces.push(buf.subarray(last, m.index));
+            last = re.lastIndex;
+            // 第一分支是隐藏标记（含退出码）；第二分支是 shell 回显出来的 printf 命令行，一并从屏幕上抹掉
+            if (m[1] !== undefined) {
+                const w = s.ai.watch;
+                if (w && w.token === m[1]) {
+                    s.ai.watch = null;
+                    clearTimeout(w.timer);
+                    w.resolve({ code: Number(m[2]) });
+                }
+            }
+        }
+        const tail = buf.subarray(last);
+        if (tail.length) {
+            let tailStr = '';
+            for (let i = 0; i < tail.length; i++) tailStr += String.fromCharCode(tail[i]);
+            let hold = 0;
+            const idx = tailStr.lastIndexOf('\x1b');
+            if (idx >= 0) {
+                const rest = tailStr.slice(idx);
+                if (/^\x1b(\](\d{0,4}(;AI[A-Za-z0-9_]*;?\d*)?)?)?$/.test(rest)) hold = rest.length;
+            }
+            if (hold) {
+                if (tail.length > hold) pieces.push(tail.subarray(0, tail.length - hold));
+                s.ai.carry = tail.subarray(tail.length - hold).slice();
+            } else {
+                pieces.push(tail);
+            }
+        }
+        for (const p of pieces) if (p.length) s.term.write(p);
+    }
+
+    /**
+     * 在交互式终端里执行一条命令并等待结束：命令后追加一个不可见的 OSC 标记，
+     * 输出里检测到标记即得到退出码。这样 sudo 提示、进度条都能照常显示与交互。
+     */
+    function runInTerminal(s, cmd, timeoutMs) {
+        return new Promise((resolve, reject) => {
+            if (!s || !s.ws || s.ws.readyState !== 1) {
+                reject(new Error('会话已断开'));
+                return;
+            }
+            if (s.status !== 'ready') {
+                reject(new Error('SSH 会话尚未就绪'));
+                return;
+            }
+            if (s.ai.watch) {
+                reject(new Error('已有命令正在执行，请等待完成'));
+                return;
+            }
+            const token = 'w' + ++state.aiSeq + '_' + Date.now().toString(36);
+            const ms = timeoutMs || 300000;
+            const timer = setTimeout(() => {
+                if (s.ai.watch && s.ai.watch.token === token) {
+                    s.ai.watch = null;
+                    resolve({ code: null, timeout: true });
+                }
+            }, ms);
+            s.ai.watch = {
+                token,
+                timer,
+                resolve: (v) => resolve(v),
+                reject: (e) => reject(e),
+            };
+            const oneLine = cmd.replace(/\s*\n\s*/g, ' ; ');
+            s.term.write('\r\n\x1b[38;5;215m✦ AI 执行：' + oneLine + '\x1b[0m\r\n');
+            const body = cmd.replace(/\r?\n/g, '\r').replace(/\r+$/, '');
+            const wrapped = body + '\rprintf "\\033]9999;AI' + token + ';%s\\007" "$?"\r';
+            sendInput(s, wrapped);
+        });
+    }
+
+    async function loadAiStatus() {
+        try {
+            state.aiStatus = await api('/api/ai/status');
+        } catch (_) {
+            state.aiStatus = null;
+        }
+        updateAiEnv();
+        return state.aiStatus;
+    }
+
+    function updateAiEnv() {
+        const osEl = $('#ai-os');
+        const hintEl = $('#ai-env-hint');
+        const modelEl = $('#ai-model');
+        const sendBtn = $('#ai-send');
+        const s = active();
+        if (osEl) {
+            if (!s) {
+                osEl.textContent = '没有活动会话';
+                osEl.title = '';
+            } else if (s.os && (s.os.pretty || s.os.system)) {
+                const bits = [];
+                bits.push(s.os.pretty || [s.os.system, s.os.release].filter(Boolean).join(' '));
+                if (s.os.pkgManager) bits.push(s.os.pkgManager);
+                else if (s.os.system) bits.push('未检测到包管理器');
+                if (s.os.system) bits.push(s.os.isRoot ? 'root' : '非 root');
+                osEl.textContent = bits.filter(Boolean).join(' · ');
+                osEl.title = '自动识别的系统环境' + (s.os.id ? '（id=' + s.os.id + (s.os.arch ? '，' + s.os.arch : '') + '）' : '');
+            } else if (s.status === 'ready') {
+                osEl.textContent = '正在识别系统…';
+                osEl.title = '';
+            } else {
+                osEl.textContent = '等待会话就绪…';
+                osEl.title = '';
+            }
+        }
+        const st = state.aiStatus;
+        if (modelEl) modelEl.textContent = st && st.configured ? st.model : '';
+        if (hintEl) {
+            if (st && !st.configured) {
+                hintEl.textContent = 'AI 未配置：请设置环境变量 ' + (st.missing && st.missing.length ? st.missing.join('、') : 'API_KEY、API_URL、MODEL');
+                hintEl.classList.add('warn');
+            } else {
+                hintEl.textContent = '';
+                hintEl.classList.remove('warn');
+            }
+        }
+        if (sendBtn) sendBtn.disabled = !!(st && !st.configured) || !s || s.ai.busy;
+    }
+
+    function aiExecStatusText(r) {
+        if (!r || !r.state) return '';
+        if (r.state === 'running') return '执行中…';
+        if (r.state === 'done') return '完成（退出码 0）';
+        if (r.state === 'failed') return '失败' + (r.code != null ? '（退出码 ' + r.code + '）' : '');
+        if (r.state === 'timeout') return '超时（命令可能仍在运行）';
+        if (r.state === 'skipped') return '已跳过';
+        return '';
+    }
+
+    function renderAiMessages() {
+        const box = $('#ai-messages');
+        if (!box) return;
+        const s = active();
+        box.textContent = '';
+        if (!s) {
+            box.appendChild(el('div', { class: 'ai-empty' }, [el('p', { text: '当前没有打开的终端会话，连接主机后即可使用 AI 助手。' })]));
+            return;
+        }
+        const list = (s.ai && s.ai.messages) || [];
+        if (!list.length) {
+            const chips = el(
+                'div',
+                { class: 'ai-chips' },
+                AI_SUGGESTIONS.map((t) =>
+                    el('button', { type: 'button', class: 'ai-chip', text: t, 'data-ai-act': 'suggest', 'data-text': t })
+                )
+            );
+            box.appendChild(
+                el('div', { class: 'ai-empty' }, [
+                    el('div', { class: 'ai-empty-ic', html: icon('ai', 22) }),
+                    el('p', { class: 'ai-empty-title', text: '告诉我想在这台服务器上做什么' }),
+                    el('p', { class: 'ai-empty-sub', text: '我会先自动识别系统与包管理器，再生成对应命令并发送到终端执行。' }),
+                    chips,
+                ])
+            );
+            return;
+        }
+        list.forEach((m, mi) => {
+            if (m.role === 'user') {
+                box.appendChild(el('div', { class: 'ai-msg user' }, [el('div', { class: 'ai-bubble', text: m.text })]));
+                return;
+            }
+            const wrap = el('div', { class: 'ai-msg assistant' + (m.role === 'error' ? ' error' : '') });
+            const bubble = el('div', { class: 'ai-bubble' });
+            if (m.pending) {
+                bubble.appendChild(el('div', { class: 'ai-typing' }, [el('i'), el('i'), el('i'), el('span', { text: m.text || 'AI 正在分析…' })]));
+            } else {
+                if (m.text) bubble.appendChild(el('div', { class: 'ai-text', text: m.text }));
+                if (m.risk && m.commands && m.commands.length) {
+                    const label = m.risk === 'high' ? '高风险' : m.risk === 'medium' ? '中风险' : '低风险';
+                    bubble.appendChild(el('span', { class: 'ai-risk ' + m.risk, text: label }));
+                }
+            }
+            wrap.appendChild(bubble);
+            if (!m.pending && m.commands && m.commands.length) {
+                const cmds = el('div', { class: 'ai-cmds' });
+                m.commands.forEach((cmd, ci) => {
+                    const r = (m.execResults && m.execResults[ci]) || null;
+                    cmds.appendChild(
+                        el('div', { class: 'ai-cmd' + (r && r.state ? ' ' + r.state : '') }, [
+                            el('div', { class: 'ai-cmd-head' }, [
+                                el('span', { class: 'ai-cmd-no', text: '命令 ' + (ci + 1) }),
+                                el('span', { class: 'ai-cmd-state', text: aiExecStatusText(r) }),
+                                el('button', { type: 'button', class: 'ai-mini', text: '复制', 'data-ai-act': 'copy', 'data-msg': String(mi), 'data-cmd': String(ci) }),
+                                el('button', {
+                                    type: 'button',
+                                    class: 'ai-mini primary',
+                                    text: r && r.state === 'running' ? '执行中' : '执行',
+                                    'data-ai-act': 'run',
+                                    'data-msg': String(mi),
+                                    'data-cmd': String(ci),
+                                }),
+                            ]),
+                            el('code', { class: 'ai-cmd-code', text: cmd }),
+                        ])
+                    );
+                });
+                wrap.appendChild(cmds);
+            }
+            if (!m.pending && m.role !== 'error') {
+                const meta = [];
+                if (m.model) meta.push(m.model);
+                if (m.execState === 'running') meta.push('正在终端中执行…');
+                if (m.execState === 'done') meta.push('命令执行结束');
+                if (m.execError) meta.push(m.execError);
+                if (meta.length) wrap.appendChild(el('div', { class: 'ai-meta', text: meta.join(' · ') }));
+            }
+            box.appendChild(wrap);
+        });
+        box.scrollTop = box.scrollHeight;
+    }
+
+    async function runSingleAiCommand(s, msg, ci) {
+        if (s.status !== 'ready') {
+            toast('会话尚未连接就绪，请稍后再试', 'err');
+            return;
+        }
+        if (s.ai.executing) {
+            toast('已有 AI 命令正在执行，请稍候');
+            return;
+        }
+        s.ai.executing = true;
+        msg.execResults = msg.execResults || [];
+        msg.execResults[ci] = { state: 'running' };
+        renderAiMessages();
+        try {
+            const r = await runInTerminal(s, msg.commands[ci], 300000);
+            msg.execResults[ci] = r.timeout ? { state: 'timeout', code: null } : { state: r.code === 0 ? 'done' : 'failed', code: r.code };
+        } catch (e) {
+            msg.execResults[ci] = { state: 'failed', code: null };
+            toast(String((e && e.message) || e), 'err');
+        } finally {
+            s.ai.executing = false;
+            renderAiMessages();
+            updateAiEnv();
+        }
+    }
+
+    async function executeAiCommands(s, msg) {
+        if (!msg || !msg.commands || !msg.commands.length || s.ai.executing) return;
+        if (s.status !== 'ready') {
+            toast('会话尚未连接就绪，命令未执行', 'err');
+            return;
+        }
+        s.ai.executing = true;
+        msg.execState = 'running';
+        msg.execResults = [];
+        renderAiMessages();
+        try {
+            for (let i = 0; i < msg.commands.length; i++) {
+                msg.execResults[i] = { state: 'running' };
+                renderAiMessages();
+                const r = await runInTerminal(s, msg.commands[i], 300000);
+                if (r.timeout) {
+                    msg.execResults[i] = { state: 'timeout', code: null };
+                    for (let j = i + 1; j < msg.commands.length; j++) msg.execResults[j] = { state: 'skipped' };
+                    break;
+                }
+                msg.execResults[i] = { state: r.code === 0 ? 'done' : 'failed', code: r.code };
+                if (r.code !== 0) {
+                    // 某一步失败就停下，避免后续命令在错误的状态上继续执行
+                    for (let j = i + 1; j < msg.commands.length; j++) msg.execResults[j] = { state: 'skipped' };
+                    break;
+                }
+            }
+            msg.execState = 'done';
+        } catch (e) {
+            msg.execState = 'failed';
+            msg.execError = String((e && e.message) || e);
+        } finally {
+            s.ai.executing = false;
+            renderAiMessages();
+            updateAiEnv();
+        }
+    }
+
+    async function sendAiMessage(rawText) {
+        const s = active();
+        if (!s) {
+            toast('当前没有打开的会话', 'err');
+            return;
+        }
+        if (s.status !== 'ready') {
+            toast('会话尚未连接就绪，请稍后再试', 'err');
+            return;
+        }
+        if (s.ai.busy) {
+            toast('AI 正在思考，请稍候');
+            return;
+        }
+        const text = String(rawText || '').trim();
+        if (!text) return;
+        if (state.aiStatus && state.aiStatus.configured === false) {
+            toast('AI 未配置：请设置环境变量 ' + (state.aiStatus.missing || []).join('、'), 'err');
+            return;
+        }
+        const input = $('#ai-input');
+        if (input) input.value = '';
+        s.ai.messages.push({ role: 'user', text });
+        const pending = { role: 'assistant', pending: true, text: '正在识别系统并分析…' };
+        s.ai.messages.push(pending);
+        s.ai.busy = true;
+        renderAiMessages();
+        updateAiEnv();
+        const sendBtn = $('#ai-send');
+        if (sendBtn) {
+            sendBtn.disabled = true;
+            sendBtn.textContent = '分析中';
+        }
+        try {
+            const os = await ensureOs(s);
+            const includeOut = $('#ai-include-output') && $('#ai-include-output').checked;
+            const lastOutput = includeOut ? allBufferText(s).slice(-2000) : '';
+            const body = {
+                message: text,
+                history: s.ai.history.slice(-12),
+                context: { host: s.host || '', username: s.username || '', os: aiOsContext(os), lastOutput },
+            };
+            const res = await api('/api/ai/chat', { method: 'POST', body });
+            pending.pending = false;
+            pending.text = res.reply || '（没有返回说明）';
+            pending.commands = Array.isArray(res.commands) ? res.commands : [];
+            pending.risk = res.risk || 'low';
+            pending.model = res.model || '';
+            s.ai.history.push({ role: 'user', content: text });
+            s.ai.history.push({
+                role: 'assistant',
+                content: pending.text + (pending.commands.length ? '\n' + pending.commands.map((c) => '$ ' + c).join('\n') : ''),
+            });
+            if (s.ai.history.length > 24) s.ai.history = s.ai.history.slice(-24);
+            renderAiMessages();
+            if (pending.commands.length) {
+                const auto = $('#ai-auto') && $('#ai-auto').checked;
+                if (auto && pending.risk === 'high') {
+                    toast('AI 判断该操作风险较高，已暂停自动执行，请确认后手动点击「执行」', 'err');
+                } else if (auto) {
+                    await executeAiCommands(s, pending);
+                }
+            }
+        } catch (e) {
+            pending.pending = false;
+            pending.role = 'error';
+            pending.text = (e && e.message) || 'AI 请求失败';
+            renderAiMessages();
+        } finally {
+            s.ai.busy = false;
+            if (sendBtn) sendBtn.textContent = '发送';
+            updateAiEnv();
+            renderAiMessages();
+        }
+    }
+
+    async function onAiMessagesClick(ev) {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-ai-act]') : null;
+        if (!btn) return;
+        const act = btn.getAttribute('data-ai-act');
+        const s = active();
+        if (act === 'suggest') {
+            const text = btn.getAttribute('data-text') || '';
+            sendAiMessage(text);
+            return;
+        }
+        if (!s) return;
+        const mi = Number(btn.getAttribute('data-msg'));
+        const ci = Number(btn.getAttribute('data-cmd'));
+        const msg = s.ai.messages[mi];
+        if (!msg || !msg.commands || !msg.commands[ci]) return;
+        if (act === 'copy') {
+            try {
+                await copyText(msg.commands[ci]);
+                toast('已复制命令');
+            } catch (_) {
+                toast('复制失败', 'err');
+            }
+            return;
+        }
+        if (act === 'run') {
+            await runSingleAiCommand(s, msg, ci);
+        }
+    }
+
+    function toggleAiPanel(force) {
+        const panel = $('#ai-panel');
+        const view = $('#view-term');
+        if (!panel || !view) return;
+        const open = force === undefined ? panel.hidden : !!force;
+        panel.hidden = !open;
+        state.aiOpen = open;
+        view.classList.toggle('ai-open', open);
+        const btn = $('#btn-ai');
+        if (btn) btn.classList.toggle('on', open);
+        if (open) {
+            updateAiEnv();
+            renderAiMessages();
+            loadAiStatus();
+            const s = active();
+            if (s) ensureOs(s).then(() => updateAiEnv());
+            setTimeout(() => {
+                fitActive();
+                const input = $('#ai-input');
+                if (input) input.focus();
+            }, 40);
+        } else {
+            setTimeout(() => fitActive(), 40);
+        }
+    }
+
     /* ------------------------------------------------------------ session */
 
     function wsUrl(opts) {
@@ -823,9 +1395,9 @@ export function createTerminalView(cfg) {
                 }
                 onMessage(s, msg);
             } else if (ev.data instanceof ArrayBuffer) {
-                s.term.write(new Uint8Array(ev.data));
+                feedOutput(s, new Uint8Array(ev.data));
             } else if (ev.data && ev.data.arrayBuffer) {
-                ev.data.arrayBuffer().then((buf) => s.term.write(new Uint8Array(buf)));
+                ev.data.arrayBuffer().then((buf) => feedOutput(s, new Uint8Array(buf)));
             }
         };
 
@@ -839,6 +1411,7 @@ export function createTerminalView(cfg) {
             if (s.pingTimer) clearInterval(s.pingTimer);
             s.pingTimer = null;
             failSftp(s, '会话已断开');
+            failAi(s, '会话已断开');
             // 只有「还没连上就断了」才算异常。已经 ready 或正常退出的会话保持原状态，
             // 否则用户敲完 exit 之后标签会莫名其妙变红。
             if (s.status === 'ready') s.status = 'closed';
@@ -869,6 +1442,11 @@ export function createTerminalView(cfg) {
                     renderHostbar();
                     // 用户点「连接」之后就该能直接打字，不该再点一次终端
                     if (!$('#view-term').hidden) s.term.focus();
+                    if (state.aiOpen) {
+                        ensureOs(s).then(() => updateAiEnv());
+                        updateAiEnv();
+                        renderAiMessages();
+                    }
                 }
                 break;
 
@@ -878,8 +1456,19 @@ export function createTerminalView(cfg) {
 
             case 'os':
                 s.os = msg;
-                if (s.id === state.activeId) renderHostbar();
+                if (s.id === state.activeId) {
+                    renderHostbar();
+                    if (state.aiOpen) updateAiEnv();
+                }
                 break;
+
+            case 'exec': {
+                const pending = s.execPending && s.execPending.get(msg.id);
+                if (!pending) break;
+                if (msg.ok) pending.resolve(msg);
+                else pending.reject(new Error(msg.error || '远程命令执行失败'));
+                break;
+            }
 
             case 'stats':
                 s.stats = msg.stats;
@@ -1134,6 +1723,9 @@ export function createTerminalView(cfg) {
             _ui: null,
             sftpPending: new Map(),
             sftpSeq: 0,
+            execPending: new Map(),
+            execSeq: 0,
+            ai: { messages: [], history: [], busy: false, executing: false, watch: null, carry: new Uint8Array(0), osPromise: null },
         };
         state.sessions.push(s);
         renderTabs();
@@ -1167,6 +1759,11 @@ export function createTerminalView(cfg) {
             if (other.tabEl) other.tabEl.classList.toggle('on', other.id === id);
         }
         renderHostbar();
+        if (state.aiOpen) {
+            updateAiEnv();
+            renderAiMessages();
+            if (s.status === 'ready') ensureOs(s).then(() => updateAiEnv());
+        }
         requestAnimationFrame(() => {
             fitSession(s);
             if (!silent) s.term.focus();
@@ -1184,6 +1781,7 @@ export function createTerminalView(cfg) {
         if (idx < 0) return;
         const s = state.sessions[idx];
         failSftp(s, '会话已关闭');
+        failAi(s, '会话已关闭');
         try {
             if (s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ t: 'close' }));
             if (s.ws) s.ws.close();
@@ -1211,6 +1809,7 @@ export function createTerminalView(cfg) {
     function restartSession(s) {
         if (!s) return;
         failSftp(s, '会话已重连');
+        failAi(s, '会话已重连');
         try {
             if (s.ws) {
                 s.ws.onclose = null;
@@ -1228,6 +1827,10 @@ export function createTerminalView(cfg) {
         s.term.reset();
         updateTab(s);
         renderHostbar();
+        if (state.aiOpen) {
+            updateAiEnv();
+            renderAiMessages();
+        }
         sysLine(s, '正在重新连接 …', '38;5;245');
         connect(s);
     }
@@ -1332,6 +1935,35 @@ export function createTerminalView(cfg) {
             if (c.onFiles) c.onFiles(s);
         });
         on('#btn-dup', 'click', duplicate);
+        on('#btn-ai', 'click', () => toggleAiPanel());
+        on('#ai-close', 'click', () => toggleAiPanel(false));
+        on('#ai-clear', 'click', () => {
+            const s = active();
+            if (!s) return;
+            if (s.ai.busy || s.ai.executing) {
+                toast('AI 正在处理中，请稍后再清空');
+                return;
+            }
+            s.ai.messages = [];
+            s.ai.history = [];
+            renderAiMessages();
+        });
+        on('#ai-form', 'submit', (ev) => {
+            ev.preventDefault();
+            const input = $('#ai-input');
+            sendAiMessage(input ? input.value : '');
+        });
+        const aiInput = $('#ai-input');
+        if (aiInput) {
+            aiInput.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+                    ev.preventDefault();
+                    sendAiMessage(aiInput.value);
+                }
+            });
+        }
+        const aiMsgs = $('#ai-messages');
+        if (aiMsgs) aiMsgs.addEventListener('click', onAiMessagesClick);
         on('#btn-reconnect', 'click', restart);
         on('#btn-disconnect', 'click', () => {
             const s = active();

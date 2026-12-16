@@ -7,6 +7,7 @@ import { getJSON, putJSON, del, delAll, list, listLimited, getBytes, listJSON, l
 import { renderShell } from './pages.js';
 import { loadPrivateKey } from './ssh/keys.js';
 import { fingerprint } from './ssh/crypto.js';
+import { AiError, aiStatus, aiChat } from './ai.js';
 
 const VERSION = '1.0.0';
 
@@ -373,7 +374,7 @@ async function exportDecrypt(password, data) {
 
 /* -------------------------------------------------------------------- api */
 
-async function handleApi(request, env, url) {
+async function handleApi(request, env, url, ctx) {
     const path = url.pathname;
     const method = request.method;
     if (method !== 'GET' && method !== 'HEAD') assertSameOrigin(request);
@@ -487,6 +488,31 @@ async function handleApi(request, env, url) {
 
     const session = await auth.getSession(env, request);
     if (!session) return json({ error: 'unauthorized', message: '登录已过期，请重新登录' }, 401);
+
+    /* -------------------------------------------------- AI 助手 */
+
+    if (path === '/api/ai/status' && method === 'GET') {
+        return json(aiStatus(env));
+    }
+
+    if (path === '/api/ai/chat' && method === 'POST') {
+        // 每次对话都会消耗部署者的 API 额度：按会话做滑动窗口限流（5 分钟 30 次）
+        const budget = await slidingBudget(env, 'ai/' + String(session.token).slice(0, 24) + '/', AI_LIMIT, AI_WINDOW, ctx);
+        if (!budget) {
+            return json({ error: 'rate_limited', message: 'AI 请求过于频繁，请稍后再试' }, 429);
+        }
+        const body = await readJSON(request);
+        const message = String(body.message || '').trim();
+        if (!message) return json({ error: 'bad_request', message: '请输入要让 AI 处理的内容' }, 400);
+        if (message.length > 4000) return json({ error: 'bad_request', message: '内容过长（最多 4000 字）' }, 400);
+        try {
+            const result = await aiChat(env, { message, history: body.history, context: body.context });
+            return json(Object.assign({ ok: true }, result));
+        } catch (e) {
+            if (e instanceof AiError) return json({ error: e.code, message: e.message }, e.status);
+            return json({ error: 'ai_error', message: String((e && e.message) || e) }, 502);
+        }
+    }
 
     /* -------------------------------------------------- bootstrap（启动聚合） */
 
@@ -1083,6 +1109,9 @@ async function handleApi(request, env, url) {
 // 这个 Worker 就是一台免费的端口扫描器。加个按会话的预算：10 分钟 10 个目标。
 const QUICK_LIMIT = 10;
 const QUICK_WINDOW = 10 * 60 * 1000;
+// AI 对话按会话限流：5 分钟最多 30 次，避免会话被拿走或误操作时刷爆部署者的 API 额度
+const AI_LIMIT = 30;
+const AI_WINDOW = 5 * 60 * 1000;
 
 // 连保存过的主机同样要限速：以前只有临时地址那条分支有预算，
 // 拿到会话的人可以循环 /ws?hostId=... 无限往外打 TCP。
@@ -1109,7 +1138,7 @@ async function slidingBudget(env, prefix, limit, windowMs, ctx) {
         if (now - ts < windowMs) used++;
         else stale.push(o.key);
     }
-    if (stale.length) ctx.waitUntil(delAll(env, stale).catch(() => {}));
+    if (stale.length && ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(delAll(env, stale).catch(() => {}));
     if (used >= limit) return false;
     await putJSON(env, prefix + now + '-' + auth.randomHex(3), 1);
     return true;
@@ -1241,7 +1270,7 @@ export default {
                 );
             }
             if (path === '/ws') return await handleWebSocket(request, env, ctx);
-            if (path.startsWith('/api/')) return await handleApi(request, env, url);
+            if (path.startsWith('/api/')) return await handleApi(request, env, url, ctx);
             if (path === '/' || path === '/index.html') return html(renderShell(), request);
             if (env.ASSETS) {
                 const res = await env.ASSETS.fetch(request);

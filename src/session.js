@@ -35,6 +35,41 @@ export function knownKey(host, port) {
     return 'known/' + String(host).toLowerCase().replace(/[^a-z0-9.\-:\[\]]/g, '_') + '_' + port;
 }
 
+// 系统识别：一次 exec 同时拿到内核、发行版、是否 root 与可用包管理器，
+// 终端页的 AI 助手据此生成对应发行版的安装命令（apt/dnf/apk/pacman/zypper）。
+export const OS_DETECT_CMD =
+    'uname -s 2>/dev/null; uname -r 2>/dev/null; uname -m 2>/dev/null; ' +
+    'grep -E "^(PRETTY_NAME|VERSION_ID|ID|ID_LIKE)=" /etc/os-release 2>/dev/null | head -4; ' +
+    'echo "@@UID $(id -u 2>/dev/null)"; ' +
+    'echo "@@PKG $(for p in apt-get dnf yum apk pacman zypper; do command -v $p >/dev/null 2>&1 && printf \'%s \' "$p"; done)"';
+
+/** 解析 OS_DETECT_CMD 的输出（导出以便单测）。 */
+export function parseOsInfo(stdout) {
+    const text = String(stdout || '').replace(/\r/g, '');
+    const lines = text.split('\n').map((l) => l.trim());
+    const pick = (key) => {
+        const raw = (text.match(new RegExp('^' + key + '=(.*)$', 'm')) || [])[1] || '';
+        return raw.trim().replace(/^["']|["']$/g, '').trim();
+    };
+    // 前几行是 uname 输出；跳过 os-release 的 KEY=VALUE 行与 @@ 标记行
+    const head = lines.filter((l) => l && !l.startsWith('@@') && !/^[A-Z_]+=/.test(l));
+    const uidRaw = (text.match(/^@@UID\s+(\d+)\s*$/m) || [])[1];
+    const pkgRaw = (text.match(/^@@PKG\s*(.*)$/m) || [])[1] || '';
+    const pkgs = pkgRaw.trim().split(/\s+/).filter(Boolean);
+    return {
+        system: head[0] || '',
+        release: head[1] || '',
+        arch: head[2] || '',
+        pretty: pick('PRETTY_NAME'),
+        id: pick('ID').toLowerCase(),
+        idLike: pick('ID_LIKE'),
+        versionId: pick('VERSION_ID'),
+        pkgManager: pkgs[0] || '',
+        pkgs,
+        isRoot: uidRaw != null ? uidRaw === '0' : false,
+    };
+}
+
 // Single round-trip sample of the remote /proc counters.
 const STATS_CMD =
     "awk '/^cpu /{print \"@@CPU\",$2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat 2>/dev/null; " +
@@ -381,22 +416,10 @@ export class Terminal {
 
     async _startMonitor() {
         try {
-            const { stdout } = await this.client.exec(
-                'uname -s 2>/dev/null; uname -r 2>/dev/null; uname -m 2>/dev/null; ' +
-                    'grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release 2>/dev/null | head -2',
-                6000
-            );
-            const lines = stdout.split('\n').map((l) => l.trim());
-            const system = lines[0] || '';
-            const pretty = (stdout.match(/PRETTY_NAME="?([^"\n]+)"?/) || [])[1] || '';
-            this.send({
-                t: 'os',
-                system,
-                release: lines[1] || '',
-                arch: lines[2] || '',
-                pretty,
-            });
-            if (!/^Linux/i.test(system)) {
+            const { stdout } = await this.client.exec(OS_DETECT_CMD, 6000);
+            const os = parseOsInfo(stdout);
+            this.send(Object.assign({ t: 'os' }, os));
+            if (!/^Linux/i.test(os.system)) {
                 this.send({ t: 'stats-off', reason: 'non-linux' });
                 return;
             }
@@ -405,6 +428,17 @@ export class Terminal {
         } catch (_) {
             this.send({ t: 'stats-off', reason: 'unavailable' });
         }
+    }
+
+    /** 供前端按需执行一次性探测/查询命令（例如 AI 面板的补探测），返回 stdout 与退出码 */
+    async _execOp(msg) {
+        const cmd = String(msg.cmd == null ? '' : msg.cmd);
+        if (!cmd.trim()) throw new Error('命令不能为空');
+        if (cmd.length > 8000) throw new Error('命令过长（上限 8000 字符）');
+        if (!this.client || !this.client.ready || this.client.closed) throw new Error('SSH 会话尚未就绪');
+        const timeout = Math.min(15000, Math.max(1000, parseInt(msg.timeout, 10) || 6000));
+        const res = await this.client.exec(cmd, timeout);
+        this.send({ t: 'exec', id: msg.id, ok: true, stdout: res.stdout || '', code: res.code == null ? null : res.code });
     }
 
     async _sample() {
@@ -878,6 +912,10 @@ export class Terminal {
             case 'sftp':
                 if (!data.id) break;
                 this._sftpOp(data).catch((e) => this.send({ t: 'sftp', id: data.id, ok: false, error: String((e && e.message) || e) }));
+                break;
+            case 'exec':
+                if (!data.id) break;
+                this._execOp(data).catch((e) => this.send({ t: 'exec', id: data.id, ok: false, error: String((e && e.message) || e) }));
                 break;
             case 'close':
                 this.cleanup('client');

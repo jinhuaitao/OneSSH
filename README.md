@@ -88,6 +88,7 @@ npx wrangler secret put WEBSSH_SETUP_TOKEN   # 必须设置，否则拒绝初始
 ## 🧭 使用
 
 - **连接**：点主机行直连；未存凭据则弹窗临时输入。左侧闪电图标可临时连任意公网地址
+- **AI 助手**：终端页顶部点 **AI**，输入「安装 nginx」等自然语言需求，自动识别系统后生成并执行命令（需配置 `API_KEY` / `API_URL` / `MODEL`，见上文）
 - **地区**：添加主机时输入内置城市（如「东京」「北京」）会自动填入对应国家/地区，下方按钮高亮并给出提示，仍可手动改；未收录城市需自己选
 - **代码片段**：新建/编辑时可填「分组」，面板顶部按分组切换（含「未分组」），片段行内也带分组标签
 - **搜索**：顶部搜索框按名称/地址/用户名/分组/城市/备注过滤，`⌘K` 或 `/` 聚焦
@@ -109,6 +110,56 @@ npx wrangler secret put WEBSSH_SETUP_TOKEN   # 必须设置，否则拒绝初始
 | 触屏长按 | 浮动菜单：复制 / 全选 / 粘贴；按住不放继续拖动可跨行扩选，拖到上下边缘自动滚屏 |
 
 </details>
+
+## 🤖 AI 助手
+
+终端页顶部的 **AI** 按钮会打开侧边 AI 面板。直接用自然语言描述需求（例如「安装 nginx」），WebSSH 会：
+
+1. **自动识别系统**：通过 SSH 执行探测，读取 `uname`、`/etc/os-release`、当前用户 UID 与可用包管理器（`apt-get / dnf / yum / apk / pacman / zypper`）；
+2. **交给 AI 生成命令**：把系统信息与你的需求发给 OpenAI 兼容接口，要求返回结构化 JSON（说明 + 命令列表 + 风险等级）；
+3. **自动执行**：默认把命令依次发送到当前交互式终端执行，命令输出、退出码实时显示在终端与面板里；某一步失败会停下，后续命令标记为「已跳过」。
+
+面板顶部会显示识别出的系统、包管理器与是否 root（例如 `Ubuntu 22.04.3 LTS · apt-get · root`），底部可勾选：
+
+- **自动执行**（默认开）：低/中风险命令自动发送到终端；**高风险命令（如 `rm -rf`、`mkfs`、`dd`、`shutdown`）不会自动执行**，必须手动点「执行」确认；
+- **附带终端输出**（默认关）：勾选后会把终端最近约 2000 字输出一起作为排查上下文发给 AI；不勾选时只发送系统信息与你的需求，不发送终端内容与任何主机凭据。
+
+### 环境变量
+
+在 Cloudflare Worker 的 **Variables and Secrets** 里添加：
+
+| 变量 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `API_KEY` | Secret（推荐） | AI 接口密钥，服务端以 `Authorization: Bearer <API_KEY>` 调用 |
+| `API_URL` | Variable | OpenAI 兼容接口地址：可填 `https://api.openai.com/v1`、完整 `.../chat/completions`，或只填域名（自动补 `/v1/chat/completions`） |
+| `MODEL` | Variable | 模型名，例如 `gpt-4o-mini`、`deepseek-chat`、`qwen-plus` 等 |
+
+命令行配置示例：
+
+```bash
+npx wrangler secret put API_KEY
+# API_URL / MODEL 可写在 wrangler.jsonc 的 vars 里（见注释），或在控制台添加
+npx wrangler deploy
+```
+
+也可以直接改 `wrangler.jsonc`：
+
+```jsonc
+"vars": {
+    "API_URL": "https://api.openai.com/v1",
+    "MODEL": "gpt-4o-mini"
+}
+```
+
+未配置时面板会提示缺少哪些变量，`/api/ai/chat` 返回 503；`/api/ai/status` 只返回 `{ configured, model, missing }`，不会把 `API_KEY` 下发到浏览器。
+
+### 安全与限制
+
+- 所有 AI 请求都走 Worker 端转发并复用登录态鉴权 + 同源校验，浏览器只访问同源 `/api/ai/*`（不放开 CSP）；
+- 每个会话的 AI 请求限流为 **5 分钟 30 次**，避免误操作或会话泄露时刷爆 API 额度；
+- 风险等级由服务端二次评估（模型自报 + 破坏性命令规则），命中高危规则一律 `high`，前端不自动执行；
+- 命令在交互式 shell 中执行，所以 `sudo` 密码提示、安装进度条都能正常交互；执行结果通过隐藏标记读取退出码；
+- AI 输出仍可能出错，自动执行前请确认命令内容，生产环境建议先关闭「自动执行」。
 
 ## 🔐 安全
 
@@ -140,7 +191,7 @@ SSH 协议栈自研（`src/ssh/`），只用 WebCrypto：`curve25519-sha256` 与
 ```bash
 npm install
 npx wrangler dev        # http://127.0.0.1:8787
-npm test                # 167 个用例，无需 Cloudflare / sshd / 浏览器
+npm test                # 204 个用例，无需 Cloudflare / sshd / 浏览器
 npm run test:e2e        # 6 个用例，ssh2 起真实本地 sshd（与 npm test 里的同款用例单独跑）
 npx wrangler deploy     # 需先 wrangler login
 ```
