@@ -4,6 +4,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import worker from '../src/worker.js';
 import { Terminal, parseOsInfo, OS_DETECT_CMD } from '../src/session.js';
@@ -75,6 +76,13 @@ test('环境变量契约：API_KEY / API_URL / MODEL 三个参数必须一直保
         assert.deepEqual(st.missing, [name]);
         assert.equal(st.configured, false);
     }
+});
+
+test('部署配置：keep_vars 开启且部署脚本带 --keep-vars，重新部署保留已有环境变量', () => {
+    const wrangler = readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
+    assert.match(wrangler, /"keep_vars"\s*:\s*true/, 'wrangler.jsonc 必须开启 keep_vars，避免部署时删除控制台已有变量');
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.match(pkg.scripts.deploy, /--keep-vars/, 'npm run deploy 必须带 --keep-vars');
 });
 
 test('AI 配置：缺少环境变量时列出缺失项，且不回传密钥', () => {

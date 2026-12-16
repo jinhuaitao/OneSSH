@@ -155,7 +155,7 @@ npx wrangler secret put API_KEY
 npm run deploy        # 等价于 wrangler deploy --keep-vars，保留控制台已配置的环境变量
 ```
 
-> **重新部署请保留已添加的环境变量**：`npm run deploy` 已默认带上 `--keep-vars`，不会删除你在 Cloudflare 控制台设置的 `API_KEY` / `API_URL` / `MODEL` 等变量；`API_KEY` 作为 Secret 也不会被任何部署删除。若在 Workers Builds 控制台手动填写部署命令，请写成 `npx wrangler deploy --keep-vars`。
+> **重新部署请保留已添加的环境变量**：`wrangler.jsonc` 已设置 `"keep_vars": true`，且 `npm run deploy` 带 `--keep-vars`，即使通过 Workers Builds 直接执行 `npx wrangler deploy` 也不会删除你在 Cloudflare 控制台设置的 `API_KEY` / `API_URL` / `MODEL` 等变量；`API_KEY` 作为 Secret 也不会被任何部署删除。
 
 本地开发可复制 `.dev.vars.example` 为 `.dev.vars` 并填入 `API_KEY` / `API_URL` / `MODEL`（`.dev.vars` 含密钥，不要提交到仓库）。
 
@@ -208,7 +208,7 @@ SSH 协议栈自研（`src/ssh/`），只用 WebCrypto：`curve25519-sha256` 与
 ```bash
 npm install
 npx wrangler dev        # http://127.0.0.1:8787
-npm test                # 229 个用例，无需 Cloudflare / sshd / 浏览器
+npm test                # 230 个用例，无需 Cloudflare / sshd / 浏览器
 npm run test:e2e        # 6 个用例，ssh2 起真实本地 sshd（与 npm test 里的同款用例单独跑）
 npm run deploy          # wrangler deploy --keep-vars，需先 wrangler login
 ```

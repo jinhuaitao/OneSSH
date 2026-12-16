@@ -6,6 +6,10 @@
     "main": "src/worker.js",
     "compatibility_date": "2026-10-20",
     "workers_dev": true,
+    // 保留 Cloudflare 控制台里已配置的环境变量（API_KEY / API_URL / MODEL 等）：
+    // 即使直接执行 `wrangler deploy`（如 Workers Builds）也不会删除已有变量；
+    // Secret 本身不会被部署删除。npm run deploy 同时带了 --keep-vars 参数。
+    "keep_vars": true,
     "observability": {
         "enabled": true
     },
