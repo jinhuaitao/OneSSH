@@ -24,6 +24,7 @@ const REQUIRED = ['API_KEY', 'API_URL', 'MODEL'];
 const MAX_COMMANDS = 12;
 const MAX_CMD_LEN = 4000;
 const MAX_HISTORY = 12;
+const HISTORY_CHAR_BUDGET = 12000;
 const UPSTREAM_TIMEOUT_MS = 45000;
 
 export function aiConfig(env) {
@@ -87,6 +88,7 @@ export function buildMessages(input) {
     const pkgs = Array.isArray(os.pkgs) ? os.pkgs.map((p) => clip(p, 20)).filter(Boolean) : [];
     const pkg = clip(os.pkgManager, 40) || pkgs[0] || '';
     const isRoot = os.isRoot === true;
+    const mode = inp.mode === 'readonly' ? 'readonly' : '';
 
     const lines = [];
     lines.push('你是一名 Linux 服务器运维助手，嵌入在 WebSSH 的终端页面中。用户会用自然语言提出运维需求，你需要根据当前服务器的操作系统给出可以直接执行的命令。');
@@ -101,6 +103,7 @@ export function buildMessages(input) {
     lines.push('- 是否 root：' + (isRoot ? '是（命令不要加 sudo）' : '否（需要特权的命令请加 sudo）'));
     lines.push('- systemd：' + (os.hasSystemd ? '可用' : '不可用或未检测到（不要用 systemctl，改用 service 或直接启动）'));
     lines.push('- sudo：' + (os.hasSudo ? '可用' : '不可用或未检测到（非 root 且无 sudo 时请提示需要 root 权限）'));
+    if (mode === 'readonly') lines.push('- 当前模式：只读模式（仅允许查询/诊断命令，禁止任何修改系统的操作）');
     const lastOutput = clip(ctx.lastOutput, 2000);
     if (lastOutput) {
         lines.push('');
@@ -117,8 +120,30 @@ export function buildMessages(input) {
         lines.push(selection);
         lines.push('```');
     }
+    const recent = Array.isArray(ctx.recentResults)
+        ? ctx.recentResults.filter((r) => r && typeof r === 'object').slice(-4)
+        : [];
     const lr = ctx.lastResult && typeof ctx.lastResult === 'object' ? ctx.lastResult : null;
-    if (lr && (lr.command || lr.output)) {
+    if (recent.length) {
+        lines.push('');
+        lines.push('最近一次 AI 命令执行结果（用于判断是否需要修复或继续）：');
+        for (const r of recent) {
+            const codeTxt = r.code == null ? '未知/超时/已停止' : clip(r.code, 20);
+            lines.push('- 命令：' + (clip(r.command, 300) || '未知') + '｜退出码：' + codeTxt + (r.state ? '｜状态：' + clip(r.state, 20) : ''));
+            const outTxt = clip(r.output, 800);
+            if (outTxt) {
+                lines.push('  输出：');
+                lines.push('  ```');
+                lines.push(
+                    outTxt
+                        .split('\n')
+                        .map((l) => '  ' + l)
+                        .join('\n')
+                );
+                lines.push('  ```');
+            }
+        }
+    } else if (lr && (lr.command || lr.output)) {
         lines.push('');
         lines.push('最近一次 AI 命令执行结果（用于判断是否需要修复或继续）：');
         lines.push('- 命令：' + (clip(lr.command, 500) || '未知'));
@@ -146,14 +171,26 @@ export function buildMessages(input) {
     lines.push('9. 只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外文字，格式如下：');
     lines.push('{"reply":"给用户的简短中文说明","commands":["命令1","命令2"],"risk":"low|medium|high"}');
     lines.push('10. 如果不需要执行命令（纯问答），commands 返回空数组 []。');
+    if (mode === 'readonly') {
+        lines.push('11. 【只读模式】当前处于只读模式：只允许输出只读诊断命令（如 ls、cat、grep、find、df、du、free、ps、ss、uptime、systemctl status、journalctl、nginx -t 等）；禁止任何修改类命令（安装/卸载、rm、mv、cp、写文件、重定向写入、sed -i、chmod、chown、systemctl start/stop/restart/enable/disable、重启服务等）。如果用户要求修改系统，commands 返回空数组，并在 reply 中说明需要关闭只读模式。只读命令的 risk 设为 low。');
+    }
 
     const messages = [{ role: 'system', content: lines.join('\n') }];
-    const hist = Array.isArray(inp.history) ? inp.history.slice(-MAX_HISTORY) : [];
-    for (const h of hist) {
+    // 历史消息按从新到旧的顺序截取，并控制总字符预算，避免上下文无限膨胀
+    const hist = Array.isArray(inp.history) ? inp.history : [];
+    const picked = [];
+    let used = 0;
+    for (let i = hist.length - 1; i >= 0 && picked.length < MAX_HISTORY; i--) {
+        const h = hist[i];
         if (!h || (h.role !== 'user' && h.role !== 'assistant')) continue;
         const content = clip(h.content, 3000);
-        if (content) messages.push({ role: h.role, content });
+        if (!content) continue;
+        if (picked.length && used + content.length > HISTORY_CHAR_BUDGET) break;
+        picked.push({ role: h.role, content });
+        used += content.length;
     }
+    picked.reverse();
+    for (const h of picked) messages.push(h);
     messages.push({ role: 'user', content: clip(inp.message, 4000) });
     return messages;
 }
@@ -275,12 +312,27 @@ const PKG_PATTERNS = [
 const INTERACTIVE_RE = /(?:^|[;&|\n]\s*)(?:sudo\s+(?:-\S+\s+(?:\S+\s+)?)*)?(vi|vim|nano|emacs|less|more|man|top|htop|watch|tmux|screen|passwd|su|nmtui|raspi-config|ssh|mysql|psql)(?=\s|$)/;
 const LONG_RUNNING_RE = /\b(?:tail\b[^;&|]*\s-[a-zA-Z]*f\b|journalctl\b[^;&|]*\s(?:-f\b|--follow\b))/i;
 
+// 只读模式下禁止的修改类命令
+const READONLY_MUTATING = [
+    /\b(?:apt-get|apt|dpkg|dnf|yum|rpm|apk|pacman|zypper)\s+(?:install|remove|purge|erase|upgrade|dist-upgrade|full-upgrade|update|add|del|-S|-R|-Syu|-Sy|-U)\b/i,
+    /\b(?:pip3?|npm|yarn|pnpm|gem|cargo|go)\s+(?:install|uninstall|add|remove|update|upgrade)\b/i,
+    /\b(?:rm|rmdir|mv|cp|touch|mkdir|chmod|chown|chgrp|ln|dd|mkfs(?:\.[a-z0-9]+)?|mount|umount|swapoff|swapon|tee|truncate|shred|wipefs|parted|fdisk|useradd|userdel|usermod|groupadd|groupdel|passwd|visudo|kill|pkill|killall|reboot|shutdown|halt|poweroff)\b/i,
+    /\bsed\b[^;&|\n]*\s(?:-i|--in-place)\b/i,
+    /\b(?:systemctl|service)\s+(?:start|stop|restart|reload|enable|disable|mask|unmask|daemon-reload|reset-failed)\b/i,
+    /\bnginx\s+-s\s+(?:reload|stop|quit|reopen)\b/i,
+    /\b(?:ufw|iptables|nft)\s+(?:enable|disable|allow|deny|delete|insert|append|flush|-A|-I|-D|-F)\b/i,
+    /\bdocker\s+(?:run|rm|rmi|stop|start|restart|kill|exec|pull|push|build|tag|network|volume|compose)\b/i,
+    /\bcrontab\b(?!\s+-l\b)/i,
+    /(?:^|[^>])>>?(?!&)\s*(?!\/dev\/null\b)[^\s;|&]/,
+    /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b/i,
+];
+
 /**
  * 自动执行前的命令预检：基于模型给出的命令与已识别的系统环境，找出
  * 包管理器不匹配、缺少非交互参数、交互式程序、权限不匹配等问题。
  * 返回 [{ code, message, pause }]，pause=true 表示应暂停自动执行、等待用户确认。
  */
-export function preflightCommands(commands, context) {
+export function preflightCommands(commands, context, mode) {
     const list = Array.isArray(commands) ? commands.filter((c) => typeof c === 'string' && c.trim()) : [];
     if (!list.length) return [];
     const ctx = context && typeof context === 'object' ? context : {};
@@ -307,6 +359,14 @@ export function preflightCommands(commands, context) {
         }
     }
     const all = list.join('\n');
+
+    // 0) 只读模式：命中任何修改类命令都暂停自动执行
+    if (mode === 'readonly') {
+        const bad = list.find((cmd) => READONLY_MUTATING.some((re) => re.test(cmd)));
+        if (bad) {
+            add('readonly_violation', '只读模式下检测到可能修改系统的命令：' + clip(bad, 120) + '，已暂停自动执行', true);
+        }
+    }
 
     // 1) 包管理器与识别到的系统不一致（仅在命令只涉及一种包管理器时判断，避免误伤 fallback 链）
     if (allowed.size) {
@@ -365,6 +425,18 @@ const MAX_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 350;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const UPSTREAM_HINTS = {
+    400: '请求参数可能有误',
+    401: 'API_KEY 无效或已过期',
+    403: '无权限、余额不足或地区受限',
+    404: '请检查 API_URL 与 MODEL 是否正确',
+    429: '请求过于频繁或额度不足',
+    500: 'AI 服务端错误，请稍后重试',
+    502: 'AI 网关错误，请稍后重试',
+    503: 'AI 服务暂时不可用，请稍后重试',
+    504: 'AI 网关超时，请稍后重试',
+};
+
 function upstreamError(status, text) {
     let detail = '';
     try {
@@ -373,7 +445,8 @@ function upstreamError(status, text) {
     } catch (_) {
         detail = String(text || '').slice(0, 200);
     }
-    return new AiError(502, 'ai_upstream', 'AI 接口返回 ' + status + (detail ? '：' + String(detail).slice(0, 300) : ''));
+    const hint = UPSTREAM_HINTS[status] ? '（' + UPSTREAM_HINTS[status] + '）' : '';
+    return new AiError(502, 'ai_upstream', 'AI 接口返回 ' + status + hint + (detail ? '：' + String(detail).slice(0, 300) : ''));
 }
 
 /**
@@ -455,7 +528,7 @@ export async function aiChat(env, input) {
         throw new AiError(502, 'ai_empty', 'AI 没有返回内容');
     }
     const out = parseAiReply(content);
-    const warnings = preflightCommands(out.commands, input && input.context);
+    const warnings = preflightCommands(out.commands, input && input.context, input && input.mode);
     const rawUsage = data && data.usage && typeof data.usage === 'object' ? data.usage : null;
     const usage = rawUsage
         ? {

@@ -281,6 +281,7 @@ export function renderShell() {
       <div class="ai-head">
         <div class="ai-title">${icon('ai', 15)}<b>AI 助手</b><span class="ai-model" id="ai-model"></span></div>
         <div class="ai-head-actions">
+          <button class="ai-icon-btn" id="ai-export" type="button" title="导出对话为 Markdown">导出</button>
           <button class="ai-icon-btn" id="ai-clear" type="button" title="清空对话">清空</button>
           <button class="ai-icon-btn" id="ai-close" type="button" title="关闭" aria-label="关闭 AI 助手">${icon('close', 14)}</button>
         </div>
@@ -299,9 +300,13 @@ export function renderShell() {
         <div class="ai-composer-foot">
           <button class="ai-linkbtn" id="ai-quote-btn" type="button" title="引用终端中选中的文本">引用选中</button>
           <label class="ai-opt" title="低/中风险命令自动发送到终端执行；高风险命令必须手动确认"><input type="checkbox" id="ai-auto" checked> 自动执行</label>
-          <label class="ai-opt" title="勾选后会把终端最近约 2000 字输出一起发给 AI 作为排查上下文"><input type="checkbox" id="ai-include-output"> 附带终端输出</label>
           <button class="ai-stop" id="ai-stop" type="button" hidden>停止</button>
           <button class="ai-send" id="ai-send" type="submit">发送</button>
+        </div>
+        <div class="ai-composer-opts">
+          <label class="ai-opt" title="勾选后会把终端最近约 2000 字输出一起发给 AI 作为排查上下文"><input type="checkbox" id="ai-include-output"> 附带终端输出</label>
+          <label class="ai-opt" title="只读模式：AI 只生成查询/诊断命令，禁止修改系统；若模型仍给出修改类命令会被预检拦截并暂停自动执行"><input type="checkbox" id="ai-readonly"> 只读模式</label>
+          <label class="ai-opt" title="自动诊断：命令失败/超时时自动把失败命令、退出码与输出发给 AI 分析原因并给出修复命令（仅自动触发一次，避免循环）"><input type="checkbox" id="ai-autofix"> 自动诊断</label>
         </div>
       </form>
     </aside>

@@ -14,7 +14,8 @@ const OS_DETECT_CMD =
     'echo "@@SUDO $(command -v sudo >/dev/null 2>&1 && echo 1 || echo 0)"; ' +
     'echo "@@PKG $(for p in apt-get dnf yum apk pacman zypper; do command -v $p >/dev/null 2>&1 && printf \'%s \' "$p"; done)"';
 
-const AI_SUGGESTIONS = ['安装 nginx', '查看磁盘占用', '查看系统信息', '更新系统软件包', '查看端口占用', '查看内存占用'];
+const AI_SUGGESTIONS = ['安装 nginx', '系统巡检', '查看磁盘占用', '查看系统信息', '更新系统软件包', '查看端口占用', '查看内存占用'];
+const AI_PREF_KEY = 'webssh.ai.prefs';
 // AI 单条命令等待上限：安装类命令在慢机器/慢网络下可能超过 5 分钟
 const AI_CMD_TIMEOUT = 600000;
 // 每条命令最多捕获的输出字节与展示字符数
@@ -1117,25 +1118,66 @@ export function createTerminalView(cfg) {
         if (last < raw.length) appendPlain(raw.slice(last));
     }
 
-    /** 取最近一次已执行完成的 AI 命令结果，作为下一轮对话的上下文 */
-    function lastAiResult(s) {
+    /** 取最近一次已执行的 AI 命令结果列表，作为下一轮对话与自动诊断的上下文 */
+    function recentAiResults(s, limit) {
+        const max = limit || 4;
         const list = (s && s.ai && s.ai.messages) || [];
         for (let i = list.length - 1; i >= 0; i--) {
             const m = list[i];
             if (m.role !== 'assistant' || !m.commands || !m.execResults) continue;
-            for (let j = m.commands.length - 1; j >= 0; j--) {
+            const out = [];
+            for (let j = 0; j < m.commands.length && out.length < max; j++) {
                 const r = m.execResults[j];
-                if (r && r.state && r.state !== 'running') {
-                    return {
-                        command: m.commands[j],
-                        code: r.code == null ? null : r.code,
-                        state: r.state,
-                        output: String(r.output || '').slice(-2000),
-                    };
-                }
+                if (!r || !r.state || r.state === 'running') continue;
+                out.push({
+                    command: m.commands[j],
+                    code: r.code == null ? null : r.code,
+                    state: r.state,
+                    output: String(r.output || '').slice(-800),
+                });
             }
+            if (out.length) return out;
         }
-        return null;
+        return [];
+    }
+
+    function buildDiagnosePrompt(msg) {
+        if (!msg || !msg.commands || !msg.execResults) return '';
+        let idx = -1;
+        msg.execResults.forEach((r, i) => {
+            if (r && (r.state === 'failed' || r.state === 'timeout')) idx = i;
+        });
+        if (idx < 0) return '';
+        const r = msg.execResults[idx];
+        const out = r.output ? r.output.slice(-2500) : '（无输出）';
+        const codeTxt = r.code == null ? (r.state === 'timeout' ? '超时' : '未知') : String(r.code);
+        return (
+            '【AI 诊断】上一条命令执行失败，请分析原因并给出修复命令。\n命令：' +
+            msg.commands[idx] +
+            '\n退出码：' +
+            codeTxt +
+            '\n输出：\n' +
+            out
+        );
+    }
+
+    function loadAiPrefs() {
+        try {
+            return JSON.parse(localStorage.getItem(AI_PREF_KEY) || '{}') || {};
+        } catch (_) {
+            return {};
+        }
+    }
+
+    function saveAiPrefs() {
+        try {
+            const out = {};
+            for (const id of ['ai-auto', 'ai-include-output', 'ai-readonly', 'ai-autofix']) {
+                const box = $('#' + id);
+                if (box) out[id] = !!box.checked;
+            }
+            localStorage.setItem(AI_PREF_KEY, JSON.stringify(out));
+        } catch (_) {}
     }
 
     /* ---------- 对话持久化（sessionStorage，仅当前标签页，刷新后可恢复） ---------- */
@@ -1160,6 +1202,8 @@ export function createTerminalView(cfg) {
                     .map((w) => ({ code: String(w.code || ''), message: String(w.message || '').slice(0, 300), pause: !!w.pause }));
             }
             if (m.model) item.model = String(m.model);
+            if (m.readonly) item.readonly = true;
+            if (m.isDiagnose) item.isDiagnose = true;
             if (m.elapsedMs) item.elapsedMs = Number(m.elapsedMs) || 0;
             if (m.usage && typeof m.usage === 'object') item.usage = m.usage;
             if (typeof m.retryText === 'string' && m.retryText) item.retryText = m.retryText.slice(0, 4000);
@@ -1442,6 +1486,8 @@ export function createTerminalView(cfg) {
             if (!m.pending && m.role !== 'error') {
                 const meta = [];
                 if (m.model) meta.push(m.model);
+                if (m.readonly) meta.push('只读模式');
+                if (m.isDiagnose) meta.push('自动诊断');
                 if (m.elapsedMs) meta.push((m.elapsedMs / 1000).toFixed(1) + 's');
                 if (m.usage && m.usage.totalTokens) meta.push(m.usage.totalTokens + ' tokens');
                 if (m.execState === 'running') meta.push('正在终端中执行…');
@@ -1540,8 +1586,10 @@ export function createTerminalView(cfg) {
         }
     }
 
-    async function sendAiMessage(rawText) {
-        const s = active();
+    async function sendAiMessage(rawText, opts) {
+        const o = opts || {};
+        if (o.session && !state.sessions.includes(o.session)) return;
+        const s = o.session || active();
         if (!s) {
             toast('当前没有打开的会话', 'err');
             return;
@@ -1569,8 +1617,10 @@ export function createTerminalView(cfg) {
         s.ai.quote = '';
         renderAiQuote();
         s.ai.stopRequested = false;
+        const readonly = !!($('#ai-readonly') && $('#ai-readonly').checked);
+        const isDiagnose = !!o.isDiagnose;
         s.ai.messages.push({ role: 'user', text, quote });
-        const pending = { role: 'assistant', pending: true, text: '正在识别系统并分析…', retryText: text };
+        const pending = { role: 'assistant', pending: true, text: '正在识别系统并分析…', retryText: text, readonly, isDiagnose };
         s.ai.messages.push(pending);
         s.ai.busy = true;
         renderAiMessages();
@@ -1586,9 +1636,11 @@ export function createTerminalView(cfg) {
             const os = await ensureOs(s);
             const includeOut = $('#ai-include-output') && $('#ai-include-output').checked;
             const lastOutput = includeOut ? allBufferText(s).slice(-2000) : '';
-            const lastResult = lastAiResult(s);
+            const recentResults = recentAiResults(s, 4);
+            const lastResult = recentResults[0] || null;
             const body = {
                 message: text,
+                mode: readonly ? 'readonly' : '',
                 history: s.ai.history.slice(-12),
                 context: {
                     host: s.host || '',
@@ -1597,6 +1649,7 @@ export function createTerminalView(cfg) {
                     cwd: s.cwd || '',
                     lastOutput,
                     lastResult,
+                    recentResults,
                     selection: quote,
                 },
             };
@@ -1627,6 +1680,11 @@ export function createTerminalView(cfg) {
                     toast('命令预检发现问题，已暂停自动执行，请查看提示后手动点击「执行」', 'err');
                 } else if (auto) {
                     await executeAiCommands(s, pending);
+                    const autoFix = $('#ai-autofix') && $('#ai-autofix').checked;
+                    if (autoFix && !pending.isDiagnose && !s.ai.stopRequested) {
+                        const prompt = buildDiagnosePrompt(pending);
+                        if (prompt) pending._autoDiagnose = prompt;
+                    }
                 }
             }
         } catch (e) {
@@ -1645,6 +1703,15 @@ export function createTerminalView(cfg) {
             updateAiEnv();
             renderAiMessages();
             saveAiChat(s);
+            const nextPrompt = pending._autoDiagnose;
+            delete pending._autoDiagnose;
+            if (nextPrompt) {
+                toast('命令执行失败，正在让 AI 自动分析原因…');
+                setTimeout(() => {
+                    if (s.ai.busy || !state.sessions.includes(s)) return;
+                    sendAiMessage(nextPrompt, { session: s, isDiagnose: true });
+                }, 60);
+            }
         }
     }
 
@@ -1672,27 +1739,12 @@ export function createTerminalView(cfg) {
                 if (prev && prev.role === 'user' && prev.text === text) s.ai.messages.splice(idx - 1, 1);
             }
             renderAiMessages();
-            sendAiMessage(text);
+            sendAiMessage(text, { session: s, isDiagnose: !!msg.isDiagnose });
             return;
         }
         if (act === 'diagnose') {
-            if (!msg || !msg.commands || !msg.execResults) return;
-            let idx = -1;
-            msg.execResults.forEach((r, i) => {
-                if (r && (r.state === 'failed' || r.state === 'timeout')) idx = i;
-            });
-            if (idx < 0) return;
-            const r = msg.execResults[idx];
-            const out = r.output ? r.output.slice(-2500) : '（无输出）';
-            const codeTxt = r.code == null ? (r.state === 'timeout' ? '超时' : '未知') : String(r.code);
-            const prompt =
-                '【AI 诊断】上一条命令执行失败，请分析原因并给出修复命令。\n命令：' +
-                msg.commands[idx] +
-                '\n退出码：' +
-                codeTxt +
-                '\n输出：\n' +
-                out;
-            sendAiMessage(prompt);
+            const prompt = buildDiagnosePrompt(msg);
+            if (prompt) sendAiMessage(prompt, { session: s, isDiagnose: true });
             return;
         }
         if (act === 'runall') {
@@ -1737,6 +1789,62 @@ export function createTerminalView(cfg) {
             }
             await runSingleAiCommand(s, msg, ci);
         }
+    }
+
+    function exportAiChat() {
+        const s = active();
+        if (!s) {
+            toast('当前没有打开的会话', 'err');
+            return;
+        }
+        const list = (s.ai && s.ai.messages) || [];
+        if (!list.some((m) => m && !m.pending)) {
+            toast('当前没有可导出的对话', 'err');
+            return;
+        }
+        const lines = [
+            '# WebSSH AI 对话',
+            '',
+            '- 主机：' + (s.host || '') + ':' + (s.port || 22),
+            '- 用户：' + (s.username || ''),
+            '- 导出时间：' + new Date().toLocaleString(),
+            '',
+        ];
+        for (const m of list) {
+            if (!m || m.pending) continue;
+            if (m.role === 'user') {
+                lines.push('## 用户', '');
+                if (m.quote) lines.push('> 引用：' + String(m.quote).replace(/\n/g, '\n> '), '');
+                lines.push(m.text || '', '');
+                continue;
+            }
+            lines.push(m.role === 'error' ? '## 错误' : '## AI' + (m.model ? '（' + m.model + '）' : ''), '');
+            lines.push(m.text || '', '');
+            if (m.warnings && m.warnings.length) {
+                for (const w of m.warnings) lines.push('- ⚠ ' + ((w && w.message) || w));
+                lines.push('');
+            }
+            if (m.commands && m.commands.length) {
+                m.commands.forEach((cmd, i) => {
+                    const r = (m.execResults && m.execResults[i]) || null;
+                    lines.push('```bash', cmd, '```');
+                    if (r && r.state) lines.push('- 状态：' + aiExecStatusText(r));
+                    if (r && r.output) lines.push('```text', r.output.slice(-2000), '```');
+                });
+                lines.push('');
+            }
+        }
+        const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        a.href = url;
+        a.download = 'webssh-ai-' + String(s.host || 'session').replace(/[^a-zA-Z0-9._-]/g, '_') + '-' + stamp + '.md';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast('已导出 AI 对话');
     }
 
     function toggleAiPanel(force) {
@@ -2385,6 +2493,20 @@ export function createTerminalView(cfg) {
         on('#btn-ai', 'click', () => toggleAiPanel());
         on('#ai-close', 'click', () => toggleAiPanel(false));
         on('#ai-stop', 'click', () => stopAi(active()));
+        on('#ai-export', 'click', exportAiChat);
+        // 恢复/保存 AI 面板选项偏好（自动执行、附带输出、只读模式、自动诊断）
+        const aiPrefs = loadAiPrefs();
+        for (const [id, dflt] of [
+            ['ai-auto', true],
+            ['ai-include-output', false],
+            ['ai-readonly', false],
+            ['ai-autofix', false],
+        ]) {
+            const box = $('#' + id);
+            if (!box) continue;
+            box.checked = typeof aiPrefs[id] === 'boolean' ? aiPrefs[id] : dflt;
+            box.addEventListener('change', saveAiPrefs);
+        }
         on('#ai-clear', 'click', () => {
             const s = active();
             if (!s) return;

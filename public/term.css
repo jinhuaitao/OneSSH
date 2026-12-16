@@ -1198,3 +1198,11 @@
     background: #21160f;
     color: #ffb98d;
 }
+
+/* AI 输入区第二行选项与导出 */
+.ai-composer-opts {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}

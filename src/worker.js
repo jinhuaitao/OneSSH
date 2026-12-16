@@ -505,8 +505,9 @@ async function handleApi(request, env, url, ctx) {
         const message = String(body.message || '').trim();
         if (!message) return json({ error: 'bad_request', message: '请输入要让 AI 处理的内容' }, 400);
         if (message.length > 4000) return json({ error: 'bad_request', message: '内容过长（最多 4000 字）' }, 400);
+        const mode = body.mode === 'readonly' ? 'readonly' : '';
         try {
-            const result = await aiChat(env, { message, history: body.history, context: body.context });
+            const result = await aiChat(env, { message, history: body.history, context: body.context, mode });
             return json(Object.assign({ ok: true }, result));
         } catch (e) {
             if (e instanceof AiError) return json({ error: e.code, message: e.message }, e.status);

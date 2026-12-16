@@ -176,6 +176,38 @@ test('提示词：引用终端选中内容与当前目录', () => {
     assert.match(sys, /Address already in use/);
 });
 
+test('提示词：只读模式加入强约束规则', () => {
+    const msgs = buildMessages({ message: '看看系统状态', mode: 'readonly' });
+    const sys = msgs[0].content;
+    assert.match(sys, /当前模式：只读模式/);
+    assert.match(sys, /【只读模式】/);
+    assert.match(sys, /禁止任何修改类命令/);
+    assert.match(sys, /只读命令的 risk 设为 low/);
+});
+
+test('提示词：recentResults 支持多条命令结果，历史消息受总字符预算限制', () => {
+    const recent = [
+        { command: 'apt-get update', code: 0, state: 'done', output: 'Hit:1 ...' },
+        { command: 'apt-get install -y nginx', code: 100, state: 'failed', output: 'E: Unable to locate package nginx' },
+    ];
+    const msgs = buildMessages({ message: '继续', context: { recentResults: recent } });
+    const sys = msgs[0].content;
+    assert.match(sys, /apt-get update/);
+    assert.match(sys, /apt-get install -y nginx/);
+    assert.match(sys, /退出码：100/);
+    assert.match(sys, /Unable to locate package nginx/);
+
+    // 很长的历史只保留最新的若干条，且总长度不超过预算
+    const history = [];
+    for (let i = 0; i < 12; i++) history.push({ role: i % 2 ? 'assistant' : 'user', content: 'h' + i + '-' + 'x'.repeat(2900) });
+    const msgs2 = buildMessages({ message: '现在', history });
+    const histMsgs = msgs2.slice(1, -1);
+    assert.ok(histMsgs.length >= 1 && histMsgs.length < 12, '应裁剪历史条数');
+    const total = histMsgs.reduce((n, m) => n + m.content.length, 0);
+    assert.ok(total <= 12000, '历史总字符数应受预算限制，实际 ' + total);
+    assert.ok(histMsgs[histMsgs.length - 1].content.startsWith('h11-'), '应保留最新一条历史');
+});
+
 test('提示词：历史消息只保留合法角色，系统信息缺失时有兜底说明', () => {
     const msgs = buildMessages({
         message: '看看磁盘',
@@ -355,6 +387,63 @@ test('预检：权限相关提示只提示不暂停', () => {
     assert.equal(x.pause, false);
 });
 
+test('预检：只读模式拦截修改类命令，放行只读诊断命令', () => {
+    const ubuntu = { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: true, hasSudo: true };
+    for (const cmd of [
+        'apt-get update',
+        'apt-get install -y nginx',
+        'rm -f /tmp/x',
+        'systemctl restart nginx',
+        'systemctl enable --now nginx',
+        'sed -i s/a/b/ /etc/nginx/nginx.conf',
+        'echo hi > /tmp/x',
+        'nginx -s reload',
+        'docker rm foo',
+        'ufw allow 80',
+    ]) {
+        const w = preflightCommands([cmd], { os: ubuntu }, 'readonly');
+        assert.equal(w.some((x) => x.code === 'readonly_violation' && x.pause === true), true, cmd + ' 应被只读模式拦截');
+    }
+    for (const cmd of [
+        'cat /etc/os-release',
+        'df -h',
+        'free -m',
+        'systemctl status nginx',
+        'journalctl -u nginx -n 50',
+        'nginx -t',
+        'docker ps',
+        'echo hi 2>/dev/null',
+        'ss -tlnp',
+    ]) {
+        const w = preflightCommands([cmd], { os: ubuntu }, 'readonly');
+        assert.equal(w.some((x) => x.code === 'readonly_violation'), false, cmd + ' 不应被只读模式拦截');
+    }
+});
+
+test('上游错误提示：401/404/429 带中文原因说明', async () => {
+    const env = makeEnv({ API_KEY: 'k', API_URL: 'https://llm.example/v1', MODEL: 'm' });
+    for (const [status, re] of [
+        [401, /API_KEY 无效或已过期/],
+        [404, /请检查 API_URL 与 MODEL/],
+        [429, /请求过于频繁或额度不足/],
+    ]) {
+        let calls = 0;
+        await assert.rejects(
+            () =>
+                withFetch(
+                    async () => {
+                        calls++;
+                        return new Response(JSON.stringify({ error: { message: 'x' } }), { status });
+                    },
+                    () => aiChat(env, { message: 'hi' })
+                ),
+            (e) => e instanceof AiError && e.code === 'ai_upstream' && new RegExp(String(status)).test(e.message) && re.test(e.message)
+        );
+        if (status === 429) assert.equal(calls, 2, '429 应重试一次');
+        else assert.equal(calls, 1, status + ' 不应重试');
+    }
+});
+
 /* ------------------------------------------------------------- 端到端路由 */
 
 test('AI 对话接口：把系统信息发给模型，返回命令并自动评估风险', async () => {
@@ -527,6 +616,33 @@ test('aiChat 兼容 choices[0].text 与 output_text 响应形态', async () => {
     );
     assert.equal(out.reply, 'ok');
     assert.equal(out.model, 'alt-model');
+});
+
+test('AI 对话接口：只读模式透传到提示词，并拦截模型给出的修改命令', async () => {
+    const { env, cookie } = await setupApp(AI_ENV);
+    let captured = null;
+    const stub = async (url, init) => {
+        captured = JSON.parse(init.body);
+        return okCompletion(
+            JSON.stringify({ reply: '只读模式下不应修改系统', commands: ['apt-get install -y nginx'], risk: 'low' })
+        );
+    };
+    const r = await withFetch(stub, () =>
+        call(env, '/api/ai/chat', {
+            method: 'POST',
+            cookie,
+            body: {
+                message: '安装 nginx',
+                mode: 'readonly',
+                context: { os: { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: true, hasSudo: true } },
+            },
+        })
+    );
+    assert.equal(r.status, 200, r.text);
+    assert.match(captured.messages[0].content, /【只读模式】/);
+    const w = (r.json.warnings || []).find((x) => x.code === 'readonly_violation');
+    assert.ok(w, '只读模式下修改命令应产生 readonly_violation 警告');
+    assert.equal(w.pause, true);
 });
 
 test('AI 对话限流：同一会话 5 分钟内超过 30 次返回 429', async () => {

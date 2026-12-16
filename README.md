@@ -133,6 +133,12 @@ npx wrangler secret put WEBSSH_SETUP_TOKEN   # 必须设置，否则拒绝初始
 - **耗时与用量**：每条 AI 回复底部显示模型、响应耗时与 token 用量（上游返回 `usage` 时），每条命令显示执行耗时；
 - **上游重试**：AI 接口网络错误、429 或 5xx 会自动重试一次；
 - **命令预检**：后端会对模型返回的命令做二次预检——包管理器是否匹配识别到的系统（apt/dnf/yum/apk/pacman/zypper）、安装命令是否缺少 `-y`/`--noconfirm` 等非交互参数、是否包含 `vim`/`top`/`less`/`ssh` 等交互式程序或 `tail -f` 长驻命令、root 下多余的 `sudo`、非 root 且无 `sudo` 等；命中会卡住自动执行的问题时，面板显示警告并暂停自动执行，等待手动确认；
+- **只读模式**：勾选后 AI 只生成查询/诊断命令（`ls`/`cat`/`df`/`free`/`systemctl status`/`journalctl` 等），提示词禁止修改类命令；服务端预检会再次拦截 `apt-get update/install`、`rm`、`sed -i`、重定向写入、`systemctl restart/enable`、`nginx -s reload`、`docker rm` 等修改命令并暂停自动执行；
+- **自动诊断**：勾选后，自动执行的命令失败或超时会自动把失败命令、退出码与输出发回 AI 分析原因并给出修复命令（仅自动触发一次，避免循环；也可随时手动点「让 AI 分析失败原因」）；
+- **导出对话**：面板顶部「导出」可把当前对话（含引用、命令、状态、输出与警告）下载为 Markdown 文件；
+- **多命令结果上下文**：下一轮对话会把最近一次执行的至多 4 条命令结果（命令、退出码、状态、输出摘要）一起发给 AI；历史消息按总字符预算裁剪，避免上下文膨胀；
+- **更友好的错误提示**：上游 401/403/404/429/5xx 会附带中文原因说明（如 `API_KEY 无效或已过期`、`请检查 API_URL 与 MODEL`）；
+- **选项偏好记忆**：自动执行、附带终端输出、只读模式、自动诊断四个开关保存在浏览器 `localStorage`，下次打开保持上次选择；
 - **对话持久化**：对话按 `主机:端口:用户名` 存在当前标签页的 `sessionStorage` 中，刷新页面或重连后自动恢复（关闭标签页即清除），「清空」会同时清掉本地记录；
 - **快捷开关**：`Alt+A` 开关 AI 面板；输入框随内容自动增高；
 - AI 回复支持轻量 Markdown（代码块、行内代码、加粗）渲染；单条命令等待上限 10 分钟（可在终端里继续与 `sudo` 密码提示交互）；设置页会显示 AI 是否已配置及当前模型，并提供「测试连接」按钮。
@@ -208,7 +214,7 @@ SSH 协议栈自研（`src/ssh/`），只用 WebCrypto：`curve25519-sha256` 与
 ```bash
 npm install
 npx wrangler dev        # http://127.0.0.1:8787
-npm test                # 230 个用例，无需 Cloudflare / sshd / 浏览器
+npm test                # 235 个用例，无需 Cloudflare / sshd / 浏览器
 npm run test:e2e        # 6 个用例，ssh2 起真实本地 sshd（与 npm test 里的同款用例单独跑）
 npm run deploy          # wrangler deploy --keep-vars，需先 wrangler login
 ```
