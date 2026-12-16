@@ -6,7 +6,7 @@
     "description": "在浏览器里使用的 SSH 客户端，运行于 Cloudflare Workers",
     "scripts": {
         "dev": "wrangler dev",
-        "deploy": "wrangler deploy",
+        "deploy": "wrangler deploy --keep-vars",
         "check": "wrangler deploy --dry-run --outdir=.wrangler/dry-run",
         "icons": "node tools/make-icons.mjs",
         "test": "node --import ./tests/register.mjs --test \"tests/*.test.mjs\"",

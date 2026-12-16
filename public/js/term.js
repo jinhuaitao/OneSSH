@@ -1153,6 +1153,12 @@ export function createTerminalView(cfg) {
             if (typeof m.quote === 'string' && m.quote) item.quote = m.quote.slice(0, 2000);
             if (Array.isArray(m.commands)) item.commands = m.commands.filter((c) => typeof c === 'string').slice(0, 12);
             if (m.risk) item.risk = String(m.risk);
+            if (Array.isArray(m.warnings)) {
+                item.warnings = m.warnings
+                    .filter((w) => w && typeof w === 'object')
+                    .slice(0, 6)
+                    .map((w) => ({ code: String(w.code || ''), message: String(w.message || '').slice(0, 300), pause: !!w.pause }));
+            }
             if (m.model) item.model = String(m.model);
             if (m.elapsedMs) item.elapsedMs = Number(m.elapsedMs) || 0;
             if (m.usage && typeof m.usage === 'object') item.usage = m.usage;
@@ -1359,6 +1365,13 @@ export function createTerminalView(cfg) {
                 }
             }
             wrap.appendChild(bubble);
+            if (!m.pending && m.warnings && m.warnings.length) {
+                const wbox = el('div', { class: 'ai-warnings' });
+                for (const w of m.warnings) {
+                    wbox.appendChild(el('div', { class: 'ai-warning' + (w && w.pause ? ' pause' : ''), text: '⚠ ' + ((w && w.message) || String(w)) }));
+                }
+                wrap.appendChild(wbox);
+            }
             if (!m.pending && m.commands && m.commands.length) {
                 const cmds = el('div', { class: 'ai-cmds' });
                 let failedIdx = -1;
@@ -1594,6 +1607,7 @@ export function createTerminalView(cfg) {
             pending.text = res.reply || '（没有返回说明）';
             pending.commands = Array.isArray(res.commands) ? res.commands : [];
             pending.risk = res.risk || 'low';
+            pending.warnings = Array.isArray(res.warnings) ? res.warnings : [];
             pending.model = res.model || '';
             pending.elapsedMs = Number(res.elapsedMs) || 0;
             pending.usage = res.usage && typeof res.usage === 'object' ? res.usage : null;
@@ -1606,8 +1620,11 @@ export function createTerminalView(cfg) {
             renderAiMessages();
             if (pending.commands.length && !s.ai.stopRequested) {
                 const auto = $('#ai-auto') && $('#ai-auto').checked;
+                const hasPauseWarning = (pending.warnings || []).some((w) => w && w.pause);
                 if (auto && pending.risk === 'high') {
                     toast('AI 判断该操作风险较高，已暂停自动执行，请确认后手动点击「执行」', 'err');
+                } else if (auto && hasPauseWarning) {
+                    toast('命令预检发现问题，已暂停自动执行，请查看提示后手动点击「执行」', 'err');
                 } else if (auto) {
                     await executeAiCommands(s, pending);
                 }

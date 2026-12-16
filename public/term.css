@@ -1177,3 +1177,24 @@
     color: #e6edf3;
     background: #151b23;
 }
+
+/* 命令预检提示 */
+.ai-warnings {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.ai-warning {
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid #3d3320;
+    background: #1a1710;
+    color: #e8c07d;
+    font-size: 11px;
+    line-height: 1.5;
+}
+.ai-warning.pause {
+    border-color: #5a3a20;
+    background: #21160f;
+    color: #ffb98d;
+}

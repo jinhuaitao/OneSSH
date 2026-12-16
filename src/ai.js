@@ -249,6 +249,116 @@ export function parseAiReply(text) {
     return finalize(reply, sanitizeCommands(cmds), '');
 }
 
+/* ------------------------------------------------------------- 命令预检 */
+
+const PKG_FAMILY = {
+    'apt-get': 'apt',
+    apt: 'apt',
+    dpkg: 'apt',
+    dnf: 'dnf',
+    yum: 'yum',
+    rpm: 'rpm',
+    apk: 'apk',
+    pacman: 'pacman',
+    zypper: 'zypper',
+};
+
+const PKG_PATTERNS = [
+    ['apt', /\b(?:apt-get|apt|dpkg)\b/],
+    ['dnf', /\bdnf\b/],
+    ['yum', /\byum\b/],
+    ['apk', /\bapk\b/],
+    ['pacman', /\bpacman\b/],
+    ['zypper', /\bzypper\b/],
+];
+
+const INTERACTIVE_RE = /(?:^|[;&|\n]\s*)(?:sudo\s+(?:-\S+\s+(?:\S+\s+)?)*)?(vi|vim|nano|emacs|less|more|man|top|htop|watch|tmux|screen|passwd|su|nmtui|raspi-config|ssh|mysql|psql)(?=\s|$)/;
+const LONG_RUNNING_RE = /\b(?:tail\b[^;&|]*\s-[a-zA-Z]*f\b|journalctl\b[^;&|]*\s(?:-f\b|--follow\b))/i;
+
+/**
+ * 自动执行前的命令预检：基于模型给出的命令与已识别的系统环境，找出
+ * 包管理器不匹配、缺少非交互参数、交互式程序、权限不匹配等问题。
+ * 返回 [{ code, message, pause }]，pause=true 表示应暂停自动执行、等待用户确认。
+ */
+export function preflightCommands(commands, context) {
+    const list = Array.isArray(commands) ? commands.filter((c) => typeof c === 'string' && c.trim()) : [];
+    if (!list.length) return [];
+    const ctx = context && typeof context === 'object' ? context : {};
+    const os = ctx.os && typeof ctx.os === 'object' ? ctx.os : {};
+    const warnings = [];
+    const seen = new Set();
+    const add = (code, message, pause) => {
+        if (seen.has(code)) return;
+        seen.add(code);
+        warnings.push({ code, message, pause: !!pause });
+    };
+    const isRoot = os.isRoot === true;
+    const hasSudo = os.hasSudo === true;
+    const pkgManager = String(os.pkgManager || '').toLowerCase();
+    const pkgs = Array.isArray(os.pkgs) ? os.pkgs.map((p) => String(p).toLowerCase()) : [];
+    const allowed = new Set();
+    for (const p of [pkgManager, ...pkgs]) {
+        if (!p) continue;
+        if (p === 'dnf' || p === 'yum') {
+            allowed.add('dnf');
+            allowed.add('yum');
+        } else if (PKG_FAMILY[p]) {
+            allowed.add(PKG_FAMILY[p]);
+        }
+    }
+    const all = list.join('\n');
+
+    // 1) 包管理器与识别到的系统不一致（仅在命令只涉及一种包管理器时判断，避免误伤 fallback 链）
+    if (allowed.size) {
+        const used = new Set();
+        for (const [family, re] of PKG_PATTERNS) if (re.test(all)) used.add(family);
+        if (used.size === 1) {
+            const only = Array.from(used)[0];
+            if (!allowed.has(only)) {
+                add('pkg_mismatch', '命令使用的包管理器（' + only + '）与识别到的系统（' + (pkgManager || pkgs.join('/')) + '）不一致，可能无法安装', true);
+            }
+        }
+    }
+
+    // 2) 缺少非交互参数，自动执行可能停在确认提示
+    for (const cmd of list) {
+        if (/\bapt(?:-get)?\s+(?:install|upgrade|dist-upgrade|full-upgrade)\b/.test(cmd) && !/(?:\s|^)-y(?:\s|$)|--yes|--assume-yes/.test(cmd)) {
+            add('non_interactive', 'apt 安装/升级命令缺少 -y（建议同时加 DEBIAN_FRONTEND=noninteractive），可能停在确认提示', true);
+        }
+        if (/\b(?:dnf|yum)\s+(?:install|update|upgrade|groupinstall)\b/.test(cmd) && !/(?:\s|^)-y(?:\s|$)|--assumeyes/.test(cmd)) {
+            add('non_interactive', 'dnf/yum 安装命令缺少 -y，可能停在确认提示', true);
+        }
+        if (/\bzypper\s+(?:install|in|update|up)\b/.test(cmd) && !/(?:\s|^)-y(?:\s|$)|--non-interactive/.test(cmd)) {
+            add('non_interactive', 'zypper 安装命令缺少 -y/--non-interactive，可能停在确认提示', true);
+        }
+        if (/\bpacman\s+-S/.test(cmd) && !/--noconfirm/.test(cmd)) {
+            add('non_interactive', 'pacman 安装命令缺少 --noconfirm，可能停在确认提示', true);
+        }
+    }
+
+    // 3) 交互式程序 / 长驻命令
+    const im = all.match(INTERACTIVE_RE);
+    if (im) add('interactive', '命令包含交互式程序 ' + im[1] + '，自动执行会停在等待输入的状态', true);
+    if (LONG_RUNNING_RE.test(all)) {
+        add('long_running', '命令会持续运行（tail -f / journalctl -f），可能不会自动结束', true);
+    }
+
+    // 4) 权限相关提示（只提示，不暂停）
+    if (isRoot && /\bsudo\b/.test(all)) {
+        add('sudo_unneeded', '当前已是 root，命令里的 sudo 可能多余（部分精简系统没有安装 sudo）', false);
+    }
+    if (!isRoot && os.hasSudo === false && /\bsudo\b/.test(all)) {
+        add('sudo_missing', '未检测到 sudo，但命令使用了 sudo，可能因找不到命令而失败', false);
+    }
+    if (!isRoot && os.hasSudo === false && !/\bsudo\b/.test(all)) {
+        const installs =
+            /\b(?:apt-get|apt|dnf|yum|apk|pacman|zypper)\s+(?:install|add|-S|in)\b/.test(all) ||
+            /\bsystemctl\s+(?:enable|start|restart)\b/.test(all);
+        if (installs) add('need_root', '当前非 root 且未检测到 sudo，安装/服务命令可能因权限不足失败', false);
+    }
+    return warnings;
+}
+
 /* --------------------------------------------------------------- 调用接口 */
 
 const MAX_ATTEMPTS = 2;
@@ -345,6 +455,7 @@ export async function aiChat(env, input) {
         throw new AiError(502, 'ai_empty', 'AI 没有返回内容');
     }
     const out = parseAiReply(content);
+    const warnings = preflightCommands(out.commands, input && input.context);
     const rawUsage = data && data.usage && typeof data.usage === 'object' ? data.usage : null;
     const usage = rawUsage
         ? {
@@ -357,6 +468,7 @@ export async function aiChat(env, input) {
         reply: out.reply,
         commands: out.commands,
         risk: out.risk,
+        warnings,
         model: (data && typeof data.model === 'string' && data.model) || cfg.model,
         elapsedMs: Date.now() - startedAt,
         usage,

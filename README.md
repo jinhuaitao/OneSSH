@@ -74,7 +74,7 @@ node tools/bench-transfer.mjs --read-chunk=262144 --write-chunk=131072 --delay=1
 1. 控制台开通 **R2**（同意条款即可）
 2. 仓库推到 GitHub（公开私有都行）
 3. Workers & Pages → Create → **Connect to Git**
-4. 构建设置：`Build = npm install`，`Deploy = npx wrangler deploy`
+4. 构建设置：`Build = npm install`，`Deploy = npx wrangler deploy --keep-vars`
 5. 部署后设置 `WEBSSH_SETUP_TOKEN` 密钥，打开域名初始化管理员
 
 ```bash
@@ -132,6 +132,7 @@ npx wrangler secret put WEBSSH_SETUP_TOKEN   # 必须设置，否则拒绝初始
 - **环境上下文更完整**：除系统/包管理器/root/systemd/sudo 外，还会读取 shell 通过 OSC 7 上报的当前目录（`cwd`）一并提供给模型；
 - **耗时与用量**：每条 AI 回复底部显示模型、响应耗时与 token 用量（上游返回 `usage` 时），每条命令显示执行耗时；
 - **上游重试**：AI 接口网络错误、429 或 5xx 会自动重试一次；
+- **命令预检**：后端会对模型返回的命令做二次预检——包管理器是否匹配识别到的系统（apt/dnf/yum/apk/pacman/zypper）、安装命令是否缺少 `-y`/`--noconfirm` 等非交互参数、是否包含 `vim`/`top`/`less`/`ssh` 等交互式程序或 `tail -f` 长驻命令、root 下多余的 `sudo`、非 root 且无 `sudo` 等；命中会卡住自动执行的问题时，面板显示警告并暂停自动执行，等待手动确认；
 - **对话持久化**：对话按 `主机:端口:用户名` 存在当前标签页的 `sessionStorage` 中，刷新页面或重连后自动恢复（关闭标签页即清除），「清空」会同时清掉本地记录；
 - **快捷开关**：`Alt+A` 开关 AI 面板；输入框随内容自动增高；
 - AI 回复支持轻量 Markdown（代码块、行内代码、加粗）渲染；单条命令等待上限 10 分钟（可在终端里继续与 `sudo` 密码提示交互）；设置页会显示 AI 是否已配置及当前模型，并提供「测试连接」按钮。
@@ -151,8 +152,10 @@ npx wrangler secret put WEBSSH_SETUP_TOKEN   # 必须设置，否则拒绝初始
 ```bash
 npx wrangler secret put API_KEY
 # API_URL / MODEL 可写在 wrangler.jsonc 的 vars 里（见注释），或在控制台添加
-npx wrangler deploy
+npm run deploy        # 等价于 wrangler deploy --keep-vars，保留控制台已配置的环境变量
 ```
+
+> **重新部署请保留已添加的环境变量**：`npm run deploy` 已默认带上 `--keep-vars`，不会删除你在 Cloudflare 控制台设置的 `API_KEY` / `API_URL` / `MODEL` 等变量；`API_KEY` 作为 Secret 也不会被任何部署删除。若在 Workers Builds 控制台手动填写部署命令，请写成 `npx wrangler deploy --keep-vars`。
 
 本地开发可复制 `.dev.vars.example` 为 `.dev.vars` 并填入 `API_KEY` / `API_URL` / `MODEL`（`.dev.vars` 含密钥，不要提交到仓库）。
 
@@ -205,9 +208,9 @@ SSH 协议栈自研（`src/ssh/`），只用 WebCrypto：`curve25519-sha256` 与
 ```bash
 npm install
 npx wrangler dev        # http://127.0.0.1:8787
-npm test                # 224 个用例，无需 Cloudflare / sshd / 浏览器
+npm test                # 229 个用例，无需 Cloudflare / sshd / 浏览器
 npm run test:e2e        # 6 个用例，ssh2 起真实本地 sshd（与 npm test 里的同款用例单独跑）
-npx wrangler deploy     # 需先 wrangler login
+npm run deploy          # wrangler deploy --keep-vars，需先 wrangler login
 ```
 
 `npm test` 用 Node 内置 `node:test`：内存 R2（含条件写与分页）+ `cloudflare:sockets` 桩，覆盖加解密、SFTP、API 鉴权、限流、安全加固等；E2E 用例用 `ssh2` 起真实本地服务器验证握手、认证、exec 与 SFTP chmod，无 `ssh-keygen` 的环境会自动跳过。

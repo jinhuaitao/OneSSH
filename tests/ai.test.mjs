@@ -14,6 +14,7 @@ import {
     buildMessages,
     parseAiReply,
     assessRisk,
+    preflightCommands,
     aiChat,
     AiError,
 } from '../src/ai.js';
@@ -266,6 +267,86 @@ test('风险：破坏性命令强制 high，覆盖模型自报的 low', () => {
     assert.equal(assessRisk(['apt-get install -y nginx'], 'low'), 'medium');
 });
 
+/* ------------------------------------------------------------- 命令预检 */
+
+test('预检：与系统匹配的非交互安装命令不产生警告', () => {
+    const ubuntu = { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: false, hasSudo: true };
+    assert.deepEqual(
+        preflightCommands(['sudo apt-get update', 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nginx', 'nginx -v'], { os: ubuntu }),
+        []
+    );
+    const rocky = { pkgManager: 'dnf', pkgs: ['dnf', 'yum'], isRoot: true, hasSudo: false };
+    assert.deepEqual(preflightCommands(['dnf install -y nginx', 'systemctl enable --now nginx'], { os: rocky }), []);
+    const alpine = { pkgManager: 'apk', pkgs: ['apk'], isRoot: true, hasSudo: false };
+    assert.deepEqual(preflightCommands(['apk add --no-cache nginx'], { os: alpine }), []);
+    // 没有系统信息时不做包管理器判断
+    assert.deepEqual(preflightCommands(['apt-get install -y nginx'], {}), []);
+});
+
+test('预检：包管理器与系统不一致时暂停自动执行（fallback 链不误报）', () => {
+    const ubuntu = { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: true, hasSudo: true };
+    let w = preflightCommands(['apk add --no-cache nginx'], { os: ubuntu });
+    assert.equal(w.length, 1);
+    assert.equal(w[0].code, 'pkg_mismatch');
+    assert.equal(w[0].pause, true);
+    assert.match(w[0].message, /apk/);
+    assert.match(w[0].message, /apt-get/);
+
+    // 同时出现多种包管理器的 fallback 链不报 mismatch
+    w = preflightCommands(['command -v apt-get >/dev/null && apt-get install -y nginx || apk add nginx'], { os: ubuntu });
+    assert.equal(w.some((x) => x.code === 'pkg_mismatch'), false);
+});
+
+test('预检：缺少非交互参数时暂停自动执行', () => {
+    const ubuntu = { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: true, hasSudo: true };
+    let w = preflightCommands(['apt-get install nginx'], { os: ubuntu });
+    assert.equal(w.some((x) => x.code === 'non_interactive' && x.pause === true), true);
+
+    const rocky = { pkgManager: 'dnf', pkgs: ['dnf'], isRoot: true, hasSudo: false };
+    w = preflightCommands(['dnf install nginx'], { os: rocky });
+    assert.equal(w.some((x) => x.code === 'non_interactive' && x.pause === true), true);
+
+    const arch = { pkgManager: 'pacman', pkgs: ['pacman'], isRoot: true, hasSudo: false };
+    w = preflightCommands(['pacman -S nginx'], { os: arch });
+    assert.equal(w.some((x) => x.code === 'non_interactive' && x.pause === true), true);
+    assert.deepEqual(preflightCommands(['pacman -S --noconfirm nginx'], { os: arch }), []);
+});
+
+test('预检：交互式程序与长驻命令会暂停自动执行', () => {
+    const ubuntu = { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: true, hasSudo: true };
+    let w = preflightCommands(['vim /etc/nginx/nginx.conf'], { os: ubuntu });
+    assert.equal(w.some((x) => x.code === 'interactive' && x.pause === true), true);
+    w = preflightCommands(['sudo systemctl restart nginx', 'sudo vim /etc/nginx/nginx.conf'], { os: ubuntu });
+    assert.equal(w.some((x) => x.code === 'interactive'), true);
+    // ssh-keygen 不应被误判成 ssh 交互程序
+    w = preflightCommands(['ssh-keygen -t ed25519 -N "" -f /root/.ssh/id_ed25519'], { os: ubuntu });
+    assert.equal(w.some((x) => x.code === 'interactive'), false);
+
+    w = preflightCommands(['tail -f /var/log/nginx/access.log'], { os: ubuntu });
+    assert.equal(w.some((x) => x.code === 'long_running' && x.pause === true), true);
+    w = preflightCommands(['journalctl -f -u nginx'], { os: ubuntu });
+    assert.equal(w.some((x) => x.code === 'long_running'), true);
+});
+
+test('预检：权限相关提示只提示不暂停', () => {
+    const root = { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: true, hasSudo: false };
+    let w = preflightCommands(['sudo apt-get install -y nginx'], { os: root });
+    let x = w.find((i) => i.code === 'sudo_unneeded');
+    assert.ok(x);
+    assert.equal(x.pause, false);
+
+    const noSudo = { pkgManager: 'apt-get', pkgs: ['apt-get'], isRoot: false, hasSudo: false };
+    w = preflightCommands(['sudo apt-get install -y nginx'], { os: noSudo });
+    x = w.find((i) => i.code === 'sudo_missing');
+    assert.ok(x);
+    assert.equal(x.pause, false);
+
+    w = preflightCommands(['apt-get install -y nginx'], { os: noSudo });
+    x = w.find((i) => i.code === 'need_root');
+    assert.ok(x);
+    assert.equal(x.pause, false);
+});
+
 /* ------------------------------------------------------------- 端到端路由 */
 
 test('AI 对话接口：把系统信息发给模型，返回命令并自动评估风险', async () => {
@@ -300,6 +381,7 @@ test('AI 对话接口：把系统信息发给模型，返回命令并自动评�
     assert.equal(r.json.reply, '检测到 Ubuntu，使用 apt 安装 nginx 并启动服务。');
     assert.equal(r.json.commands.length, 3);
     assert.equal(r.json.risk, 'medium');
+    assert.deepEqual(r.json.warnings, [], '与系统匹配的安装命令不应产生预检警告');
     assert.equal(r.json.model, 'test-model');
 
     assert.equal(captured.url, 'https://llm.example/v1/chat/completions');

@@ -12,6 +12,9 @@
     // AI 助手（可选）：API_URL 与 MODEL 可以写在这里，API_KEY 属于密钥，请用命令行保存：
     //   npx wrangler secret put API_KEY
     // API_URL 填 OpenAI 兼容接口地址，例如 https://api.openai.com/v1（或完整 .../chat/completions）
+    // 重新部署请使用 `npm run deploy`（即 wrangler deploy --keep-vars），
+    // 这样不会删除已经在 Cloudflare 控制台配置的 API_KEY / API_URL / MODEL 等环境变量；
+    // 部署本身也不会删除 Secret。
     // "vars": {
     //     "API_URL": "https://api.openai.com/v1",
     //     "MODEL": "gpt-4o-mini"
