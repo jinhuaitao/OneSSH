@@ -161,7 +161,7 @@ npx wrangler deploy
 - 所有 AI 请求都走 Worker 端转发并复用登录态鉴权 + 同源校验，浏览器只访问同源 `/api/ai/*`（不放开 CSP）；
 - 每个会话的 AI 请求限流为 **5 分钟 30 次**，避免误操作或会话泄露时刷爆 API 额度；
 - 风险等级由服务端二次评估（模型自报 + 破坏性命令规则），命中高危规则一律 `high`，前端不自动执行；
-- 命令在交互式 shell 中执行，所以 `sudo` 密码提示、安装进度条都能正常交互；执行结果通过隐藏标记读取退出码；
+- 命令在交互式 shell 中执行，所以 `sudo` 密码提示、安装进度条都能正常交互；执行结果通过隐藏标记读取退出码，标记命令的回显由 `public/js/ai-stream.js` 按行状态机清除（兼容 bash/zsh 在窄终端折行时插入 `\r`、`\x1b[K` 等控制序列的情况）；
 - AI 输出仍可能出错，自动执行前请确认命令内容，生产环境建议先关闭「自动执行」。
 
 ## 🔐 安全
@@ -194,7 +194,7 @@ SSH 协议栈自研（`src/ssh/`），只用 WebCrypto：`curve25519-sha256` 与
 ```bash
 npm install
 npx wrangler dev        # http://127.0.0.1:8787
-npm test                # 207 个用例，无需 Cloudflare / sshd / 浏览器
+npm test                # 220 个用例，无需 Cloudflare / sshd / 浏览器
 npm run test:e2e        # 6 个用例，ssh2 起真实本地 sshd（与 npm test 里的同款用例单独跑）
 npx wrangler deploy     # 需先 wrangler login
 ```

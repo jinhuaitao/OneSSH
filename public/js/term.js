@@ -2,6 +2,7 @@
 
 import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText, api } from './ui.js';
 import { shouldBlockPullToRefresh, wordRange, joinLines, selectionRows, selectionRange } from './touch-select.js';
+import { AiMarkerFilter } from './ai-stream.js';
 
 // 与 src/session.js 的 OS_DETECT_CMD 保持一致：一次 exec 拿到系统、发行版、是否 root 与包管理器
 const OS_DETECT_CMD =
@@ -925,10 +926,9 @@ export function createTerminalView(cfg) {
         if (s.ai && s.ai.watch) {
             const w = s.ai.watch;
             s.ai.watch = null;
-            clearTimeout(w.timer);
+            disposeWatch(w);
             w.reject(new Error(reason || '会话已断开'));
         }
-        if (s.ai) s.ai.carry = new Uint8Array(0);
         if (s.execPending && s.execPending.size) {
             for (const p of Array.from(s.execPending.values())) p.reject(new Error(reason || '会话已断开'));
             s.execPending.clear();
@@ -954,69 +954,22 @@ export function createTerminalView(cfg) {
         return text.length > AI_OUTPUT_CHARS ? text.slice(-AI_OUTPUT_CHARS) : text;
     }
 
-    /**
-     * 把服务端输出喂给 xterm；执行 AI 命令时拦截隐藏标记
-     * （ESC ] 9999 ; AI<token> ; <exit code> BEL），解析退出码且不把标记写到屏幕上。
-     * 用逐字节 latin1 扫描 ASCII 标记，避免 UTF-8 多字节字符跨分片时被破坏；
-     * 同时把标记之前的原始输出字节收集到 watch 里，供面板展示与回传 AI 分析。
-     */
+    // AI 命令执行期间的终端输出交给 AiMarkerFilter：隐藏标记命令行（含窄终端下被
+    // readline 插入控制序列的回显）会被清除，命令输出与 sudo 提示照常显示并收集。
     function feedOutput(s, u8) {
         const watch = s.ai.watch;
         if (!watch) {
             s.term.write(u8);
             return;
         }
-        const prev = s.ai.carry && s.ai.carry.length ? s.ai.carry : null;
-        let buf = u8;
-        if (prev) {
-            buf = new Uint8Array(prev.length + u8.length);
-            buf.set(prev, 0);
-            buf.set(u8, prev.length);
-        }
-        s.ai.carry = new Uint8Array(0);
-        let str = '';
-        for (let i = 0; i < buf.length; i++) str += String.fromCharCode(buf[i]);
-        const re = /\x1b\]9999;AI([A-Za-z0-9_]+);(\d+)\x07|printf "\\033\]9999;AI[A-Za-z0-9_]+;%s\\007" "\$\?"/g;
-        const pieces = [];
-        const pushOut = (p) => {
-            if (!p.length) return;
-            pieces.push(p);
-            const w = s.ai.watch;
-            if (w && w.capture) w.capture(p);
-        };
-        let last = 0;
-        let m;
-        while ((m = re.exec(str))) {
-            if (m.index > last) pushOut(buf.subarray(last, m.index));
-            last = re.lastIndex;
-            // 第一分支是隐藏标记（含退出码）；第二分支是 shell 回显出来的 printf 命令行，一并从屏幕上抹掉
-            if (m[1] !== undefined) {
-                const w = s.ai.watch;
-                if (w && w.token === m[1]) {
-                    s.ai.watch = null;
-                    clearTimeout(w.timer);
-                    w.resolve({ code: Number(m[2]), output: w.output() });
-                }
-            }
-        }
-        const tail = buf.subarray(last);
-        if (tail.length) {
-            let tailStr = '';
-            for (let i = 0; i < tail.length; i++) tailStr += String.fromCharCode(tail[i]);
-            let hold = 0;
-            const idx = tailStr.lastIndexOf('\x1b');
-            if (idx >= 0) {
-                const rest = tailStr.slice(idx);
-                if (/^\x1b(\](\d{0,4}(;AI[A-Za-z0-9_]*;?\d*)?)?)?$/.test(rest)) hold = rest.length;
-            }
-            if (hold) {
-                if (tail.length > hold) pushOut(tail.subarray(0, tail.length - hold));
-                s.ai.carry = tail.subarray(tail.length - hold).slice();
-            } else {
-                pushOut(tail);
-            }
-        }
-        for (const p of pieces) s.term.write(p);
+        watch.filter.push(u8);
+    }
+
+    function disposeWatch(w) {
+        if (!w) return;
+        if (w.timer) clearTimeout(w.timer);
+        w.timer = null;
+        if (w.filter) w.filter.dispose();
     }
 
     /**
@@ -1042,6 +995,7 @@ export function createTerminalView(cfg) {
             const watch = {
                 token,
                 timer: null,
+                filter: null,
                 chunks: [],
                 bytes: 0,
                 capture(piece) {
@@ -1062,8 +1016,25 @@ export function createTerminalView(cfg) {
                 resolve: (v) => resolve(v),
                 reject: (e) => reject(e),
             };
+            watch.filter = new AiMarkerFilter(token, {
+                onWrite: (bytes) => {
+                    watch.capture(bytes);
+                    s.term.write(bytes);
+                },
+                onErase: () => s.term.write('\r\x1b[K'),
+                onMarker: (code) => {
+                    if (s.ai.watch === watch) s.ai.watch = null;
+                    if (watch.timer) clearTimeout(watch.timer);
+                    watch.timer = null;
+                    watch.filter.dispose();
+                    resolve({ code, output: watch.output() });
+                },
+                onAfter: (bytes) => s.term.write(bytes),
+            });
             watch.timer = setTimeout(() => {
                 if (s.ai.watch && s.ai.watch.token === token) {
+                    if (watch.filter) watch.filter.flush();
+                    disposeWatch(watch);
                     s.ai.watch = null;
                     resolve({ code: null, timeout: true, output: watch.output() });
                 }
@@ -1090,7 +1061,7 @@ export function createTerminalView(cfg) {
         if (s.ai.watch) {
             const w = s.ai.watch;
             s.ai.watch = null;
-            clearTimeout(w.timer);
+            disposeWatch(w);
             sendInput(s, '\x03');
             w.resolve({ code: null, cancelled: true, output: w.output() });
         }
@@ -1956,7 +1927,6 @@ export function createTerminalView(cfg) {
                 stopRequested: false,
                 controller: null,
                 watch: null,
-                carry: new Uint8Array(0),
                 osPromise: null,
             },
         };
