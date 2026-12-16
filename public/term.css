@@ -1117,3 +1117,63 @@
     background: #3a1a1a;
     color: #fff;
 }
+
+/* 引用终端选中内容与重试/执行全部 */
+.ai-quote {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid #263c57;
+    background: #101a26;
+    color: #9fc3ee;
+    font-size: 11px;
+    line-height: 1.45;
+}
+.ai-quote span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ai-quote button {
+    border: 0;
+    background: transparent;
+    color: #7f9fc4;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 2px;
+}
+.ai-quote button:hover {
+    color: #fff;
+}
+.ai-msg-quote {
+    margin-bottom: 5px;
+    padding: 4px 7px;
+    border-left: 2px solid #4a7fb5;
+    background: rgba(20, 40, 64, 0.55);
+    border-radius: 4px;
+    color: #9fc3ee;
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: normal;
+    word-break: break-word;
+}
+.ai-linkbtn {
+    border: 1px solid #1f2833;
+    background: #0f131a;
+    color: #9aa4b2;
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.ai-linkbtn:hover {
+    border-color: #3b4a5d;
+    color: #e6edf3;
+    background: #151b23;
+}

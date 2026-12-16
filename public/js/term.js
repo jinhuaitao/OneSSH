@@ -1,6 +1,6 @@
 /* Terminal view: tabs, panes, websocket sessions, live host metrics, key bar. */
 
-import { $, el, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText, api } from './ui.js';
+import { $, el, esc, icon, toast, modal, confirmModal, fmtBytes, fmtRate, fmtUptime, copyText, api } from './ui.js';
 import { shouldBlockPullToRefresh, wordRange, joinLines, selectionRows, selectionRange } from './touch-select.js';
 import { AiMarkerFilter } from './ai-stream.js';
 
@@ -1125,6 +1125,92 @@ export function createTerminalView(cfg) {
         return null;
     }
 
+    /* ---------- 对话持久化（sessionStorage，仅当前标签页，刷新后可恢复） ---------- */
+
+    function aiChatKey(s) {
+        return 'webssh.ai.' + [s.host || '', s.port || 22, s.username || ''].join(':');
+    }
+
+    function sanitizeAiMessages(list) {
+        const out = [];
+        for (const m of Array.isArray(list) ? list : []) {
+            if (!m || typeof m !== 'object' || m.pending) continue;
+            const item = { role: m.role === 'user' ? 'user' : m.role === 'error' ? 'error' : 'assistant' };
+            if (typeof m.text === 'string') item.text = m.text.slice(0, 8000);
+            if (typeof m.quote === 'string' && m.quote) item.quote = m.quote.slice(0, 2000);
+            if (Array.isArray(m.commands)) item.commands = m.commands.filter((c) => typeof c === 'string').slice(0, 12);
+            if (m.risk) item.risk = String(m.risk);
+            if (m.model) item.model = String(m.model);
+            if (typeof m.retryText === 'string' && m.retryText) item.retryText = m.retryText.slice(0, 4000);
+            if (m.execState === 'done' || m.execState === 'stopped' || m.execState === 'failed') item.execState = m.execState;
+            else if (m.execState === 'running') item.execState = 'stopped';
+            if (m.execError) item.execError = String(m.execError).slice(0, 500);
+            if (Array.isArray(m.execResults)) {
+                item.execResults = m.execResults.slice(0, 12).map((r) => {
+                    if (!r || typeof r !== 'object') return null;
+                    const res = { state: r.state === 'running' ? 'stopped' : String(r.state || '') };
+                    if (r.code != null) res.code = r.code;
+                    if (typeof r.output === 'string' && r.output) res.output = r.output.slice(-2000);
+                    return res;
+                });
+            }
+            out.push(item);
+            if (out.length >= 40) out.shift();
+        }
+        return out;
+    }
+
+    function loadAiChat(s) {
+        try {
+            const raw = sessionStorage.getItem(aiChatKey(s));
+            if (!raw) return;
+            const data = JSON.parse(raw);
+            if (!data || typeof data !== 'object') return;
+            s.ai.messages = sanitizeAiMessages(data.messages);
+            s.ai.history = Array.isArray(data.history)
+                ? data.history
+                      .filter((h) => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
+                      .slice(-24)
+                      .map((h) => ({ role: h.role, content: h.content.slice(0, 6000) }))
+                : [];
+        } catch (_) {}
+    }
+
+    function saveAiChat(s) {
+        try {
+            const payload = { v: 1, messages: sanitizeAiMessages(s.ai.messages), history: (s.ai.history || []).slice(-24) };
+            sessionStorage.setItem(aiChatKey(s), JSON.stringify(payload));
+        } catch (_) {}
+    }
+
+    function clearAiChat(s) {
+        try {
+            sessionStorage.removeItem(aiChatKey(s));
+        } catch (_) {}
+    }
+
+    /* ---------- 引用终端选中内容 ---------- */
+
+    function renderAiQuote() {
+        const box = $('#ai-quote');
+        const txt = $('#ai-quote-text');
+        const s = active();
+        const q = s && s.ai.quote ? s.ai.quote : '';
+        if (!box) return;
+        box.hidden = !q;
+        if (txt) {
+            const oneLine = q.replace(/\s+/g, ' ').trim();
+            txt.textContent = oneLine.length > 90 ? oneLine.slice(0, 90) + '…' : oneLine;
+            txt.title = q.slice(0, 500);
+        }
+    }
+
+    function setAiQuote(s, text) {
+        if (!s) return;
+        s.ai.quote = String(text || '').slice(0, 4000);
+        renderAiQuote();
+    }
+
     async function loadAiStatus() {
         try {
             state.aiStatus = await api('/api/ai/status');
@@ -1224,7 +1310,13 @@ export function createTerminalView(cfg) {
         }
         list.forEach((m, mi) => {
             if (m.role === 'user') {
-                box.appendChild(el('div', { class: 'ai-msg user' }, [el('div', { class: 'ai-bubble', text: m.text })]));
+                const bubble = el('div', { class: 'ai-bubble' });
+                if (m.quote) {
+                    const oneLine = String(m.quote).replace(/\s+/g, ' ').trim();
+                    bubble.appendChild(el('div', { class: 'ai-msg-quote', text: '引用：' + (oneLine.length > 160 ? oneLine.slice(0, 160) + '…' : oneLine) }));
+                }
+                bubble.appendChild(document.createTextNode(m.text));
+                box.appendChild(el('div', { class: 'ai-msg user' }, [bubble]));
                 return;
             }
             const wrap = el('div', { class: 'ai-msg assistant' + (m.role === 'error' ? ' error' : '') });
@@ -1267,7 +1359,7 @@ export function createTerminalView(cfg) {
                     ]);
                     if (r && r.output) {
                         box.appendChild(
-                            el('details', { class: 'ai-out' }, [
+                            el('details', { class: 'ai-out', open: r.state === 'failed' || r.state === 'timeout' }, [
                                 el('summary', { text: '输出（' + r.output.length + ' 字）' }),
                                 el('pre', { text: r.output.slice(-4000) }),
                             ])
@@ -1276,19 +1368,39 @@ export function createTerminalView(cfg) {
                     cmds.appendChild(box);
                 });
                 wrap.appendChild(cmds);
+                const actions = [];
                 if (failedIdx >= 0 && !s.ai.busy && !s.ai.executing) {
-                    wrap.appendChild(
-                        el('div', { class: 'ai-cmd-actions' }, [
-                            el('button', {
-                                type: 'button',
-                                class: 'ai-mini primary',
-                                text: '让 AI 分析失败原因',
-                                'data-ai-act': 'diagnose',
-                                'data-msg': String(mi),
-                            }),
-                        ])
+                    actions.push(
+                        el('button', {
+                            type: 'button',
+                            class: 'ai-mini primary',
+                            text: '让 AI 分析失败原因',
+                            'data-ai-act': 'diagnose',
+                            'data-msg': String(mi),
+                        })
                     );
                 }
+                const anyRunning = !!(m.execResults && m.execResults.some((r) => r && r.state === 'running'));
+                const allDone = m.commands.every((_, i) => m.execResults && m.execResults[i] && m.execResults[i].state === 'done');
+                if (!allDone && !anyRunning && !s.ai.busy && !s.ai.executing) {
+                    actions.push(
+                        el('button', {
+                            type: 'button',
+                            class: 'ai-mini',
+                            text: '执行全部',
+                            'data-ai-act': 'runall',
+                            'data-msg': String(mi),
+                        })
+                    );
+                }
+                if (actions.length) wrap.appendChild(el('div', { class: 'ai-cmd-actions' }, actions));
+            }
+            if (!m.pending && m.retryText && !s.ai.busy && !s.ai.executing) {
+                wrap.appendChild(
+                    el('div', { class: 'ai-cmd-actions' }, [
+                        el('button', { type: 'button', class: 'ai-mini', text: '重试', 'data-ai-act': 'retry', 'data-msg': String(mi) }),
+                    ])
+                );
             }
             if (!m.pending && m.role !== 'error') {
                 const meta = [];
@@ -1336,6 +1448,7 @@ export function createTerminalView(cfg) {
             s.ai.executing = false;
             renderAiMessages();
             updateAiEnv();
+            saveAiChat(s);
         }
     }
 
@@ -1346,7 +1459,9 @@ export function createTerminalView(cfg) {
             return;
         }
         s.ai.executing = true;
+        s.ai.stopRequested = false;
         msg.execState = 'running';
+        msg.execError = null;
         msg.execResults = [];
         renderAiMessages();
         updateAiEnv();
@@ -1377,6 +1492,7 @@ export function createTerminalView(cfg) {
             s.ai.executing = false;
             renderAiMessages();
             updateAiEnv();
+            saveAiChat(s);
         }
     }
 
@@ -1401,10 +1517,16 @@ export function createTerminalView(cfg) {
             return;
         }
         const input = $('#ai-input');
-        if (input) input.value = '';
+        if (input) {
+            input.value = '';
+            input.style.height = '';
+        }
+        const quote = s.ai.quote || '';
+        s.ai.quote = '';
+        renderAiQuote();
         s.ai.stopRequested = false;
-        s.ai.messages.push({ role: 'user', text });
-        const pending = { role: 'assistant', pending: true, text: '正在识别系统并分析…' };
+        s.ai.messages.push({ role: 'user', text, quote });
+        const pending = { role: 'assistant', pending: true, text: '正在识别系统并分析…', retryText: text };
         s.ai.messages.push(pending);
         s.ai.busy = true;
         renderAiMessages();
@@ -1424,11 +1546,19 @@ export function createTerminalView(cfg) {
             const body = {
                 message: text,
                 history: s.ai.history.slice(-12),
-                context: { host: s.host || '', username: s.username || '', os: aiOsContext(os), lastOutput, lastResult },
+                context: {
+                    host: s.host || '',
+                    username: s.username || '',
+                    os: aiOsContext(os),
+                    lastOutput,
+                    lastResult,
+                    selection: quote,
+                },
             };
             const res = await api('/api/ai/chat', { method: 'POST', body, signal: controller.signal });
             if (s.ai.controller === controller) s.ai.controller = null;
             pending.pending = false;
+            pending.retryText = null;
             pending.text = res.reply || '（没有返回说明）';
             pending.commands = Array.isArray(res.commands) ? res.commands : [];
             pending.risk = res.risk || 'low';
@@ -1463,6 +1593,7 @@ export function createTerminalView(cfg) {
             if (sendBtn) sendBtn.textContent = '发送';
             updateAiEnv();
             renderAiMessages();
+            saveAiChat(s);
         }
     }
 
@@ -1479,6 +1610,20 @@ export function createTerminalView(cfg) {
         if (!s) return;
         const mi = Number(btn.getAttribute('data-msg'));
         const msg = s.ai.messages[mi];
+        if (act === 'retry') {
+            const text = msg && msg.retryText;
+            if (!text || s.ai.busy) return;
+            const idx = s.ai.messages.indexOf(msg);
+            if (idx >= 0) {
+                s.ai.messages.splice(idx, 1);
+                // 连同它前面那条同文用户消息一起移除，避免重试后出现重复气泡
+                const prev = s.ai.messages[idx - 1];
+                if (prev && prev.role === 'user' && prev.text === text) s.ai.messages.splice(idx - 1, 1);
+            }
+            renderAiMessages();
+            sendAiMessage(text);
+            return;
+        }
         if (act === 'diagnose') {
             if (!msg || !msg.commands || !msg.execResults) return;
             let idx = -1;
@@ -1499,6 +1644,25 @@ export function createTerminalView(cfg) {
             sendAiMessage(prompt);
             return;
         }
+        if (act === 'runall') {
+            if (!msg || !msg.commands || !msg.commands.length) return;
+            if (s.ai.busy || s.ai.executing) {
+                toast('已有 AI 命令正在执行，请稍候');
+                return;
+            }
+            if (msg.risk === 'high') {
+                const cmdHtml = esc(msg.commands.join('\n')).replace(/\n/g, '<br>');
+                const ok = await confirmModal(
+                    '高风险操作确认',
+                    'AI 判断这组命令风险较高，确定要在终端中依次执行吗？<br><code>' + cmdHtml + '</code>',
+                    '仍然执行',
+                    true
+                );
+                if (!ok) return;
+            }
+            await executeAiCommands(s, msg);
+            return;
+        }
         const ci = Number(btn.getAttribute('data-cmd'));
         if (!msg || !msg.commands || !msg.commands[ci]) return;
         if (act === 'copy') {
@@ -1511,6 +1675,15 @@ export function createTerminalView(cfg) {
             return;
         }
         if (act === 'run') {
+            if (msg.risk === 'high') {
+                const ok = await confirmModal(
+                    '高风险操作确认',
+                    'AI 判断该命令风险较高，确定要在终端中执行吗？<br><code>' + esc(msg.commands[ci]) + '</code>',
+                    '仍然执行',
+                    true
+                );
+                if (!ok) return;
+            }
             await runSingleAiCommand(s, msg, ci);
         }
     }
@@ -1527,6 +1700,7 @@ export function createTerminalView(cfg) {
         if (btn) btn.classList.toggle('on', open);
         if (open) {
             updateAiEnv();
+            renderAiQuote();
             renderAiMessages();
             loadAiStatus();
             const s = active();
@@ -1922,6 +2096,7 @@ export function createTerminalView(cfg) {
             ai: {
                 messages: [],
                 history: [],
+                quote: '',
                 busy: false,
                 executing: false,
                 stopRequested: false,
@@ -1931,6 +2106,7 @@ export function createTerminalView(cfg) {
             },
         };
         state.sessions.push(s);
+        loadAiChat(s);
         renderTabs();
 
         term.onData((data) => sendInput(s, data));
@@ -1964,6 +2140,7 @@ export function createTerminalView(cfg) {
         renderHostbar();
         if (state.aiOpen) {
             updateAiEnv();
+            renderAiQuote();
             renderAiMessages();
             if (s.status === 'ready') ensureOs(s).then(() => updateAiEnv());
         }
@@ -2150,7 +2327,28 @@ export function createTerminalView(cfg) {
             }
             s.ai.messages = [];
             s.ai.history = [];
+            s.ai.quote = '';
+            clearAiChat(s);
+            renderAiQuote();
             renderAiMessages();
+        });
+        on('#ai-quote-btn', 'click', () => {
+            const s = active();
+            if (!s) return;
+            const sel = String(s.term.getSelection() || '').trim();
+            if (!sel) {
+                toast('请先在终端中选中要引用的文本', 'err');
+                return;
+            }
+            setAiQuote(s, sel);
+            toast('已引用选中内容');
+            const input = $('#ai-input');
+            if (input) input.focus();
+        });
+        on('#ai-quote-clear', 'click', () => {
+            const s = active();
+            if (s) s.ai.quote = '';
+            renderAiQuote();
         });
         on('#ai-form', 'submit', (ev) => {
             ev.preventDefault();
@@ -2164,6 +2362,11 @@ export function createTerminalView(cfg) {
                     ev.preventDefault();
                     sendAiMessage(aiInput.value);
                 }
+            });
+            // 输入框随内容自动增高（最多 140px，再超出由 textarea 自己滚动）
+            aiInput.addEventListener('input', () => {
+                aiInput.style.height = 'auto';
+                aiInput.style.height = Math.min(140, Math.max(54, aiInput.scrollHeight)) + 'px';
             });
         }
         const aiMsgs = $('#ai-messages');
@@ -2189,6 +2392,14 @@ export function createTerminalView(cfg) {
         document.addEventListener('keydown', (ev) => {
             if ($('#view-term').hidden) return;
             const mod = ev.ctrlKey || ev.metaKey;
+            // Alt+A：开关 AI 助手面板（用 code 认物理按键，macOS Option+A 会打出 å）
+            if (ev.altKey && !mod && (ev.code === 'KeyA' || (ev.key || '').toLowerCase() === 'a')) {
+                if (!document.querySelector('#modal-root .modal')) {
+                    ev.preventDefault();
+                    toggleAiPanel();
+                }
+                return;
+            }
             if (mod && ev.shiftKey && ev.key.toLowerCase() === 'c') {
                 const s = active();
                 if (s && s.term.hasSelection()) {

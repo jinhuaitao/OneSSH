@@ -133,6 +133,16 @@ test('提示词：把识别出的系统、包管理器与 root 身份告诉模�
     assert.equal(msgs[msgs.length - 1].content, '安装nginx');
 });
 
+test('提示词：引用终端选中内容作为本次提问对象', () => {
+    const msgs = buildMessages({
+        message: '这是什么错误？',
+        context: { selection: 'nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)' },
+    });
+    const sys = msgs[0].content;
+    assert.match(sys, /用户在终端中选中的内容/);
+    assert.match(sys, /Address already in use/);
+});
+
 test('提示词：历史消息只保留合法角色，系统信息缺失时有兜底说明', () => {
     const msgs = buildMessages({
         message: '看看磁盘',
@@ -314,6 +324,25 @@ test('aiChat 直接调用：API_URL 非法时报配置错误', async () => {
     await assert.rejects(() => aiChat(env, { message: 'hi' }), (e) => e instanceof AiError && e.code === 'ai_bad_config');
     const badProto = makeEnv({ API_KEY: 'k', API_URL: 'ftp://example.com/v1', MODEL: 'm' });
     await assert.rejects(() => aiChat(badProto, { message: 'hi' }), (e) => e instanceof AiError && e.code === 'ai_bad_config');
+});
+
+test('aiChat 兼容 choices[0].text 与 output_text 响应形态', async () => {
+    const env = makeEnv({ API_KEY: 'k', API_URL: 'https://llm.example/v1', MODEL: 'm' });
+    const reply = JSON.stringify({ reply: 'ok', commands: ['echo hi'], risk: 'low' });
+
+    let out = await withFetch(
+        async () => new Response(JSON.stringify({ choices: [{ text: reply }] }), { status: 200 }),
+        () => aiChat(env, { message: 'hi' })
+    );
+    assert.equal(out.reply, 'ok');
+    assert.deepEqual(out.commands, ['echo hi']);
+
+    out = await withFetch(
+        async () => new Response(JSON.stringify({ output_text: reply, model: 'alt-model' }), { status: 200 }),
+        () => aiChat(env, { message: 'hi' })
+    );
+    assert.equal(out.reply, 'ok');
+    assert.equal(out.model, 'alt-model');
 });
 
 test('AI 对话限流：同一会话 5 分钟内超过 30 次返回 429', async () => {

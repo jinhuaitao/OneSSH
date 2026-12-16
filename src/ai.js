@@ -108,6 +108,14 @@ export function buildMessages(input) {
         lines.push(lastOutput);
         lines.push('```');
     }
+    const selection = clip(ctx.selection, 2000);
+    if (selection) {
+        lines.push('');
+        lines.push('用户在终端中选中的内容（通常是用户本次提问的对象，请优先围绕它回答）：');
+        lines.push('```');
+        lines.push(selection);
+        lines.push('```');
+    }
     const lr = ctx.lastResult && typeof ctx.lastResult === 'object' ? ctx.lastResult : null;
     if (lr && (lr.command || lr.output)) {
         lines.push('');
@@ -302,6 +310,8 @@ export async function aiChat(env, input) {
     }
     const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
     let content = choice && choice.message ? choice.message.content : '';
+    if (!content && choice && typeof choice.text === 'string') content = choice.text;
+    if (!content && data && typeof data.output_text === 'string') content = data.output_text;
     if (Array.isArray(content)) {
         content = content.map((p) => (typeof p === 'string' ? p : (p && (p.text || p.content)) || '')).join('');
     }

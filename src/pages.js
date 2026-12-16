@@ -265,7 +265,7 @@ export function renderShell() {
     </div>
     <div class="hb-stats" id="hb-stats"></div>
     <div class="hb-actions">
-      <button class="tbtn ghost" id="btn-ai" title="AI 助手：自动识别系统并执行命令">${icon('ai', 15)}<span>AI</span></button>
+      <button class="tbtn ghost" id="btn-ai" title="AI 助手：自动识别系统并执行命令（Alt+A）">${icon('ai', 15)}<span>AI</span></button>
       <button class="tbtn ghost" id="btn-files">${icon('folder', 15)}<span>文件</span></button>
       <button class="tbtn ghost" id="btn-snippets">${icon('code', 15)}<span>代码片段</span></button>
       <button class="tbtn ghost" id="btn-dup" title="新开一个会话">${icon('plus', 15)}</button>
@@ -291,8 +291,13 @@ export function renderShell() {
       </div>
       <div class="ai-messages" id="ai-messages"></div>
       <form class="ai-composer" id="ai-form" autocomplete="off">
+        <div class="ai-quote" id="ai-quote" hidden>
+          <span id="ai-quote-text"></span>
+          <button type="button" id="ai-quote-clear" title="移除引用" aria-label="移除引用">×</button>
+        </div>
         <textarea id="ai-input" rows="2" placeholder="用自然语言描述需求，例如：安装 nginx" spellcheck="false"></textarea>
         <div class="ai-composer-foot">
+          <button class="ai-linkbtn" id="ai-quote-btn" type="button" title="引用终端中选中的文本">引用选中</button>
           <label class="ai-opt" title="低/中风险命令自动发送到终端执行；高风险命令必须手动确认"><input type="checkbox" id="ai-auto" checked> 自动执行</label>
           <label class="ai-opt" title="勾选后会把终端最近约 2000 字输出一起发给 AI 作为排查上下文"><input type="checkbox" id="ai-include-output"> 附带终端输出</label>
           <button class="ai-stop" id="ai-stop" type="button" hidden>停止</button>
