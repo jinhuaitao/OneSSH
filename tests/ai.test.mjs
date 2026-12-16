@@ -165,6 +165,55 @@ test('解析：```json 代码块、think 包裹与 $ 提示符都能处理', () 
     assert.deepEqual(out2.commands, ['apt-get install -y nginx']);
 });
 
+test('提示词：包含主机名、systemd/sudo 能力与最近一次命令执行结果', () => {
+    const msgs = buildMessages({
+        message: '继续修复',
+        context: {
+            host: '203.0.113.10',
+            username: 'deploy',
+            os: {
+                pretty: 'Debian 12',
+                id: 'debian',
+                pkgManager: 'apt-get',
+                hostname: 'web-01',
+                hasSystemd: false,
+                hasSudo: true,
+                isRoot: false,
+            },
+            lastResult: {
+                command: 'apt-get install -y nginx',
+                code: 100,
+                state: 'failed',
+                output: 'E: Could not open lock file /var/lib/dpkg/lock-frontend',
+            },
+        },
+    });
+    const sys = msgs[0].content;
+    assert.match(sys, /主机名：web-01/);
+    assert.match(sys, /systemd：不可用或未检测到/);
+    assert.match(sys, /sudo：可用/);
+    assert.match(sys, /最近一次 AI 命令执行结果/);
+    assert.match(sys, /apt-get install -y nginx/);
+    assert.match(sys, /退出码：100/);
+    assert.match(sys, /lock-frontend/);
+    assert.match(sys, /验证命令/);
+});
+
+test('解析：命令列表支持对象形式 [{ command, description }]', () => {
+    const out = parseAiReply(
+        JSON.stringify({
+            reply: '安装 nginx',
+            commands: [
+                { command: 'apt-get update', description: '更新索引' },
+                { cmd: 'DEBIAN_FRONTEND=noninteractive apt-get install -y nginx' },
+            ],
+            risk: 'medium',
+        })
+    );
+    assert.deepEqual(out.commands, ['apt-get update', 'DEBIAN_FRONTEND=noninteractive apt-get install -y nginx']);
+    assert.equal(out.risk, 'medium');
+});
+
 test('解析：模型不按 JSON 输出时退回代码块提取命令', () => {
     const out = parseAiReply('可以这样安装：\n```bash\napt-get update\n# 安装\napt-get install -y nginx\n```\n完成后会自启动。');
     assert.deepEqual(out.commands, ['apt-get update', 'apt-get install -y nginx']);
@@ -223,7 +272,9 @@ test('AI 对话接口：把系统信息发给模型，返回命令并自动评�
     assert.equal(captured.init.headers.authorization, 'Bearer sk-test-secret');
     assert.equal(captured.body.model, 'test-model');
     assert.match(captured.body.messages[0].content, /Ubuntu 22\.04\.3 LTS/);
-    assert.match(captured.body.messages[0].content, /apt-get/);
+    assert.equal(captured.body.messages[0].content.includes('apt-get'), true);
+    assert.match(captured.body.messages[0].content, /systemd：/);
+    assert.match(captured.body.messages[0].content, /sudo：/);
     assert.equal(captured.body.messages[captured.body.messages.length - 1].content, '安装nginx');
 });
 
@@ -317,9 +368,40 @@ test('OS 识别解析：Alpine root + apk，多包管理器按顺序取第一个
     assert.deepEqual(multi.pkgs, ['dnf', 'yum']);
 });
 
+test('OS 识别解析：主机名、systemd 与 sudo 能力', () => {
+    const stdout = [
+        'Linux',
+        '6.1.0',
+        'x86_64',
+        'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"',
+        'ID=debian',
+        '@@UID 1000',
+        '@@HOST web-01',
+        '@@SYSTEMD 1',
+        '@@SUDO 1',
+        '@@PKG apt-get ',
+    ].join('\n');
+    const os = parseOsInfo(stdout);
+    assert.equal(os.hostname, 'web-01');
+    assert.equal(os.hasSystemd, true);
+    assert.equal(os.hasSudo, true);
+    assert.equal(os.isRoot, false);
+    assert.equal(os.pkgManager, 'apt-get');
+
+    // 容器环境：无 systemd、无 sudo
+    const boxed = parseOsInfo('Linux\n6.6\nx86_64\nID=alpine\n@@UID 0\n@@HOST box\n@@SYSTEMD 0\n@@SUDO 0\n@@PKG apk ');
+    assert.equal(boxed.hasSystemd, false);
+    assert.equal(boxed.hasSudo, false);
+    assert.equal(boxed.hostname, 'box');
+    assert.equal(boxed.isRoot, true);
+});
+
 test('OS 识别命令：覆盖发行版、root 与常见包管理器探测', () => {
     assert.match(OS_DETECT_CMD, /\/etc\/os-release/);
     assert.match(OS_DETECT_CMD, /@@UID/);
+    assert.match(OS_DETECT_CMD, /@@HOST/);
+    assert.match(OS_DETECT_CMD, /@@SYSTEMD/);
+    assert.match(OS_DETECT_CMD, /@@SUDO/);
     assert.match(OS_DETECT_CMD, /apt-get dnf yum apk pacman zypper/);
 });
 

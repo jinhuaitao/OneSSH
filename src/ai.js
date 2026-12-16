@@ -93,10 +93,13 @@ export function buildMessages(input) {
     lines.push('');
     lines.push('当前会话环境：');
     lines.push('- 主机：' + (clip(ctx.host, 120) || '未知'));
+    lines.push('- 主机名：' + (clip(os.hostname, 120) || '未知'));
     lines.push('- 登录用户：' + (clip(ctx.username, 60) || '未知'));
     lines.push('- 操作系统：' + (osSummary(os) || '尚未识别'));
     lines.push('- 包管理器：' + (pkg ? pkg + (pkgs.length > 1 ? '（可用：' + pkgs.join(' / ') + '）' : '') : '未检测到（可能不是 Linux，或系统信息尚未就绪）'));
     lines.push('- 是否 root：' + (isRoot ? '是（命令不要加 sudo）' : '否（需要特权的命令请加 sudo）'));
+    lines.push('- systemd：' + (os.hasSystemd ? '可用' : '不可用或未检测到（不要用 systemctl，改用 service 或直接启动）'));
+    lines.push('- sudo：' + (os.hasSudo ? '可用' : '不可用或未检测到（非 root 且无 sudo 时请提示需要 root 权限）'));
     const lastOutput = clip(ctx.lastOutput, 2000);
     if (lastOutput) {
         lines.push('');
@@ -105,17 +108,35 @@ export function buildMessages(input) {
         lines.push(lastOutput);
         lines.push('```');
     }
+    const lr = ctx.lastResult && typeof ctx.lastResult === 'object' ? ctx.lastResult : null;
+    if (lr && (lr.command || lr.output)) {
+        lines.push('');
+        lines.push('最近一次 AI 命令执行结果（用于判断是否需要修复或继续）：');
+        lines.push('- 命令：' + (clip(lr.command, 500) || '未知'));
+        const codeTxt = lr.code == null ? '未知/超时/已停止' : String(lr.code);
+        lines.push('- 退出码：' + clip(codeTxt, 20));
+        if (lr.state) lines.push('- 状态：' + clip(lr.state, 20));
+        const outTxt = clip(lr.output, 1500);
+        if (outTxt) {
+            lines.push('- 输出：');
+            lines.push('```');
+            lines.push(outTxt);
+            lines.push('```');
+        }
+    }
     lines.push('');
     lines.push('规则：');
     lines.push('1. 用户说「安装 nginx」这类需求时，直接按上面识别出的系统给出安装命令，不要反问，也不要只给步骤说明。');
     lines.push('2. 安装/更新命令必须非交互：apt 用 DEBIAN_FRONTEND=noninteractive 和 -y；dnf/yum 用 -y；apk 用 --no-cache；pacman 用 --noconfirm；zypper 用 -y。');
     lines.push('3. 按系统选择包管理器：Debian/Ubuntu 用 apt-get；RHEL/CentOS/Rocky/Alma/Fedora 用 dnf（没有 dnf 再用 yum）；Alpine 用 apk；Arch 用 pacman；openSUSE 用 zypper。');
-    lines.push('4. 安装后如有必要，用 systemctl enable --now 启动并设为开机自启；若系统没有 systemd（例如容器）则跳过或改用对应服务命令。');
-    lines.push('5. 命令会由终端按顺序自动执行，每条命令必须是单行、可直接在交互式 shell 中运行；不要使用 vim、less 等需要人工交互的命令，也不要使用需要输入密码的 sudo 以外的交互。');
-    lines.push('6. 破坏性或不可逆操作（rm -rf、mkfs、dd 写盘、shutdown、reboot、清空磁盘等）必须把 risk 设为 high。');
-    lines.push('7. 只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外文字，格式如下：');
+    lines.push('4. 安装/配置类任务完成后，追加一条验证命令（如 nginx -v、systemctl is-active nginx 或 curl -I http://127.0.0.1），让用户直接看到结果。');
+    lines.push('5. 只有 systemd 可用时才用 systemctl enable --now 启动并设为开机自启；不可用时改用 service 命令或直接启动进程。');
+    lines.push('6. 命令会由终端按顺序自动执行，每条命令必须是单行、可直接在交互式 shell 中运行；不要使用 vim、less 等需要人工交互的命令。');
+    lines.push('7. 如果「最近一次 AI 命令执行结果」显示命令失败，先根据退出码和输出定位原因，再给出修复命令，不要重复执行同一条会失败的命令。');
+    lines.push('8. 破坏性或不可逆操作（rm -rf、mkfs、dd 写盘、shutdown、reboot、清空磁盘等）必须把 risk 设为 high。');
+    lines.push('9. 只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外文字，格式如下：');
     lines.push('{"reply":"给用户的简短中文说明","commands":["命令1","命令2"],"risk":"low|medium|high"}');
-    lines.push('8. 如果不需要执行命令（纯问答），commands 返回空数组 []。');
+    lines.push('10. 如果不需要执行命令（纯问答），commands 返回空数组 []。');
 
     const messages = [{ role: 'system', content: lines.join('\n') }];
     const hist = Array.isArray(inp.history) ? inp.history.slice(-MAX_HISTORY) : [];
@@ -135,7 +156,10 @@ function sanitizeCommands(input) {
     if (typeof list === 'string') list = [list];
     if (!Array.isArray(list)) return [];
     const out = [];
-    for (const raw of list) {
+    for (const item of list) {
+        let raw = item;
+        // 有些模型会返回 [{ "command": "...", "description": "..." }]，这里一并兼容
+        if (item && typeof item === 'object' && !Array.isArray(item)) raw = item.command || item.cmd || item.text || '';
         if (typeof raw !== 'string') continue;
         let cmd = raw.replace(/\r\n?/g, '\n').trim();
         // 模型偶尔会把提示符也带回来

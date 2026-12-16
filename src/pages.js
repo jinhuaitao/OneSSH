@@ -295,6 +295,7 @@ export function renderShell() {
         <div class="ai-composer-foot">
           <label class="ai-opt" title="低/中风险命令自动发送到终端执行；高风险命令必须手动确认"><input type="checkbox" id="ai-auto" checked> 自动执行</label>
           <label class="ai-opt" title="勾选后会把终端最近约 2000 字输出一起发给 AI 作为排查上下文"><input type="checkbox" id="ai-include-output"> 附带终端输出</label>
+          <button class="ai-stop" id="ai-stop" type="button" hidden>停止</button>
           <button class="ai-send" id="ai-send" type="submit">发送</button>
         </div>
       </form>

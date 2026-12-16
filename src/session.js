@@ -41,6 +41,9 @@ export const OS_DETECT_CMD =
     'uname -s 2>/dev/null; uname -r 2>/dev/null; uname -m 2>/dev/null; ' +
     'grep -E "^(PRETTY_NAME|VERSION_ID|ID|ID_LIKE)=" /etc/os-release 2>/dev/null | head -4; ' +
     'echo "@@UID $(id -u 2>/dev/null)"; ' +
+    'echo "@@HOST $(hostname 2>/dev/null || uname -n 2>/dev/null)"; ' +
+    'echo "@@SYSTEMD $([ -d /run/systemd/system ] && echo 1 || echo 0)"; ' +
+    'echo "@@SUDO $(command -v sudo >/dev/null 2>&1 && echo 1 || echo 0)"; ' +
     'echo "@@PKG $(for p in apt-get dnf yum apk pacman zypper; do command -v $p >/dev/null 2>&1 && printf \'%s \' "$p"; done)"';
 
 /** 解析 OS_DETECT_CMD 的输出（导出以便单测）。 */
@@ -54,6 +57,9 @@ export function parseOsInfo(stdout) {
     // 前几行是 uname 输出；跳过 os-release 的 KEY=VALUE 行与 @@ 标记行
     const head = lines.filter((l) => l && !l.startsWith('@@') && !/^[A-Z_]+=/.test(l));
     const uidRaw = (text.match(/^@@UID\s+(\d+)\s*$/m) || [])[1];
+    const hostname = ((text.match(/^@@HOST\s*(.*)$/m) || [])[1] || '').trim();
+    const systemdRaw = (text.match(/^@@SYSTEMD\s+([01])/m) || [])[1];
+    const sudoRaw = (text.match(/^@@SUDO\s+([01])/m) || [])[1];
     const pkgRaw = (text.match(/^@@PKG\s*(.*)$/m) || [])[1] || '';
     const pkgs = pkgRaw.trim().split(/\s+/).filter(Boolean);
     return {
@@ -64,6 +70,9 @@ export function parseOsInfo(stdout) {
         id: pick('ID').toLowerCase(),
         idLike: pick('ID_LIKE'),
         versionId: pick('VERSION_ID'),
+        hostname,
+        hasSystemd: systemdRaw === '1',
+        hasSudo: sudoRaw === '1',
         pkgManager: pkgs[0] || '',
         pkgs,
         isRoot: uidRaw != null ? uidRaw === '0' : false,

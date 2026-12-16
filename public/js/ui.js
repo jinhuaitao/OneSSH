@@ -103,7 +103,7 @@ export async function api(path, opts) {
         headers['content-type'] = 'application/json';
         body = JSON.stringify(o.body);
     }
-    const res = await fetch(path, { method: o.method || 'GET', headers, body, credentials: 'same-origin' });
+    const res = await fetch(path, { method: o.method || 'GET', headers, body, credentials: 'same-origin', signal: o.signal });
     const text = await res.text();
     let data = null;
     if (text) {

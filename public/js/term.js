@@ -8,9 +8,17 @@ const OS_DETECT_CMD =
     'uname -s 2>/dev/null; uname -r 2>/dev/null; uname -m 2>/dev/null; ' +
     'grep -E "^(PRETTY_NAME|VERSION_ID|ID|ID_LIKE)=" /etc/os-release 2>/dev/null | head -4; ' +
     'echo "@@UID $(id -u 2>/dev/null)"; ' +
+    'echo "@@HOST $(hostname 2>/dev/null || uname -n 2>/dev/null)"; ' +
+    'echo "@@SYSTEMD $([ -d /run/systemd/system ] && echo 1 || echo 0)"; ' +
+    'echo "@@SUDO $(command -v sudo >/dev/null 2>&1 && echo 1 || echo 0)"; ' +
     'echo "@@PKG $(for p in apt-get dnf yum apk pacman zypper; do command -v $p >/dev/null 2>&1 && printf \'%s \' "$p"; done)"';
 
 const AI_SUGGESTIONS = ['安装 nginx', '查看磁盘占用', '查看系统信息', '更新系统软件包'];
+// AI 单条命令等待上限：安装类命令在慢机器/慢网络下可能超过 5 分钟
+const AI_CMD_TIMEOUT = 600000;
+// 每条命令最多捕获的输出字节与展示字符数
+const AI_CAPTURE_BYTES = 128 * 1024;
+const AI_OUTPUT_CHARS = 6000;
 
 const THEME = {
     background: '#070910',
@@ -836,6 +844,9 @@ export function createTerminalView(cfg) {
             return raw.trim().replace(/^["']|["']$/g, '').trim();
         };
         const uid = (text.match(/^@@UID\s+(\d+)\s*$/m) || [])[1];
+        const hostname = ((text.match(/^@@HOST\s*(.*)$/m) || [])[1] || '').trim();
+        const systemdRaw = (text.match(/^@@SYSTEMD\s+([01])/m) || [])[1];
+        const sudoRaw = (text.match(/^@@SUDO\s+([01])/m) || [])[1];
         const pkgRaw = (text.match(/^@@PKG\s*(.*)$/m) || [])[1] || '';
         const pkgs = pkgRaw.trim().split(/\s+/).filter(Boolean);
         const out = Object.assign({}, base || {});
@@ -851,6 +862,9 @@ export function createTerminalView(cfg) {
         const versionId = pick('VERSION_ID');
         if (versionId) out.versionId = versionId;
         if (uid != null) out.isRoot = uid === '0';
+        if (hostname) out.hostname = hostname;
+        if (systemdRaw != null) out.hasSystemd = systemdRaw === '1';
+        if (sudoRaw != null) out.hasSudo = sudoRaw === '1';
         if (pkgs.length) {
             out.pkgs = pkgs;
             out.pkgManager = pkgs[0];
@@ -890,31 +904,61 @@ export function createTerminalView(cfg) {
             id: o.id || '',
             idLike: o.idLike || '',
             versionId: o.versionId || '',
+            hostname: o.hostname || '',
+            hasSystemd: !!o.hasSystemd,
+            hasSudo: !!o.hasSudo,
             pkgManager: o.pkgManager || '',
             pkgs: Array.isArray(o.pkgs) ? o.pkgs : [],
             isRoot: !!o.isRoot,
         };
     }
 
-    // 会话断开/重连时清掉所有等待中的 exec 与命令完成标记
+    // 会话断开/重连时清掉所有等待中的 exec、进行中的请求与命令完成标记
     function failAi(s, reason) {
         if (!s) return;
+        if (s.ai && s.ai.controller) {
+            try {
+                s.ai.controller.abort();
+            } catch (_) {}
+            s.ai.controller = null;
+        }
         if (s.ai && s.ai.watch) {
             const w = s.ai.watch;
             s.ai.watch = null;
             clearTimeout(w.timer);
             w.reject(new Error(reason || '会话已断开'));
         }
+        if (s.ai) s.ai.carry = new Uint8Array(0);
         if (s.execPending && s.execPending.size) {
             for (const p of Array.from(s.execPending.values())) p.reject(new Error(reason || '会话已断开'));
             s.execPending.clear();
         }
     }
 
+    /** 去掉 ANSI 控制序列与多余空行，保留最后一段便于排查错误 */
+    function cleanOutput(raw) {
+        let text = String(raw || '');
+        text = text
+            .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+            .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '')
+            .replace(/\x1b[()][A-Z0-9]/g, '')
+            .replace(/\x1b[=>]/g, '');
+        text = text
+            .replace(/\r\n/g, '\n')
+            .replace(/\r/g, '\n')
+            .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+        text = text
+            .replace(/[ \t]+\n/g, '\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+        return text.length > AI_OUTPUT_CHARS ? text.slice(-AI_OUTPUT_CHARS) : text;
+    }
+
     /**
      * 把服务端输出喂给 xterm；执行 AI 命令时拦截隐藏标记
      * （ESC ] 9999 ; AI<token> ; <exit code> BEL），解析退出码且不把标记写到屏幕上。
-     * 用逐字节 latin1 扫描 ASCII 标记，避免 UTF-8 多字节字符跨分片时被破坏。
+     * 用逐字节 latin1 扫描 ASCII 标记，避免 UTF-8 多字节字符跨分片时被破坏；
+     * 同时把标记之前的原始输出字节收集到 watch 里，供面板展示与回传 AI 分析。
      */
     function feedOutput(s, u8) {
         const watch = s.ai.watch;
@@ -934,10 +978,16 @@ export function createTerminalView(cfg) {
         for (let i = 0; i < buf.length; i++) str += String.fromCharCode(buf[i]);
         const re = /\x1b\]9999;AI([A-Za-z0-9_]+);(\d+)\x07|printf "\\033\]9999;AI[A-Za-z0-9_]+;%s\\007" "\$\?"/g;
         const pieces = [];
+        const pushOut = (p) => {
+            if (!p.length) return;
+            pieces.push(p);
+            const w = s.ai.watch;
+            if (w && w.capture) w.capture(p);
+        };
         let last = 0;
         let m;
         while ((m = re.exec(str))) {
-            if (m.index > last) pieces.push(buf.subarray(last, m.index));
+            if (m.index > last) pushOut(buf.subarray(last, m.index));
             last = re.lastIndex;
             // 第一分支是隐藏标记（含退出码）；第二分支是 shell 回显出来的 printf 命令行，一并从屏幕上抹掉
             if (m[1] !== undefined) {
@@ -945,7 +995,7 @@ export function createTerminalView(cfg) {
                 if (w && w.token === m[1]) {
                     s.ai.watch = null;
                     clearTimeout(w.timer);
-                    w.resolve({ code: Number(m[2]) });
+                    w.resolve({ code: Number(m[2]), output: w.output() });
                 }
             }
         }
@@ -960,18 +1010,18 @@ export function createTerminalView(cfg) {
                 if (/^\x1b(\](\d{0,4}(;AI[A-Za-z0-9_]*;?\d*)?)?)?$/.test(rest)) hold = rest.length;
             }
             if (hold) {
-                if (tail.length > hold) pieces.push(tail.subarray(0, tail.length - hold));
+                if (tail.length > hold) pushOut(tail.subarray(0, tail.length - hold));
                 s.ai.carry = tail.subarray(tail.length - hold).slice();
             } else {
-                pieces.push(tail);
+                pushOut(tail);
             }
         }
-        for (const p of pieces) if (p.length) s.term.write(p);
+        for (const p of pieces) s.term.write(p);
     }
 
     /**
      * 在交互式终端里执行一条命令并等待结束：命令后追加一个不可见的 OSC 标记，
-     * 输出里检测到标记即得到退出码。这样 sudo 提示、进度条都能照常显示与交互。
+     * 输出里检测到标记即得到退出码，同时收集输出。这样 sudo 提示、进度条都能照常显示与交互。
      */
     function runInTerminal(s, cmd, timeoutMs) {
         return new Promise((resolve, reject) => {
@@ -988,25 +1038,120 @@ export function createTerminalView(cfg) {
                 return;
             }
             const token = 'w' + ++state.aiSeq + '_' + Date.now().toString(36);
-            const ms = timeoutMs || 300000;
-            const timer = setTimeout(() => {
-                if (s.ai.watch && s.ai.watch.token === token) {
-                    s.ai.watch = null;
-                    resolve({ code: null, timeout: true });
-                }
-            }, ms);
-            s.ai.watch = {
+            const ms = timeoutMs || AI_CMD_TIMEOUT;
+            const watch = {
                 token,
-                timer,
+                timer: null,
+                chunks: [],
+                bytes: 0,
+                capture(piece) {
+                    if (this.bytes >= AI_CAPTURE_BYTES) return;
+                    const take = Math.min(piece.length, AI_CAPTURE_BYTES - this.bytes);
+                    this.chunks.push(piece.slice(0, take));
+                    this.bytes += take;
+                },
+                output() {
+                    const all = new Uint8Array(this.bytes);
+                    let off = 0;
+                    for (const c of this.chunks) {
+                        all.set(c, off);
+                        off += c.length;
+                    }
+                    return cleanOutput(new TextDecoder().decode(all));
+                },
                 resolve: (v) => resolve(v),
                 reject: (e) => reject(e),
             };
+            watch.timer = setTimeout(() => {
+                if (s.ai.watch && s.ai.watch.token === token) {
+                    s.ai.watch = null;
+                    resolve({ code: null, timeout: true, output: watch.output() });
+                }
+            }, ms);
+            s.ai.watch = watch;
             const oneLine = cmd.replace(/\s*\n\s*/g, ' ; ');
             s.term.write('\r\n\x1b[38;5;215m✦ AI 执行：' + oneLine + '\x1b[0m\r\n');
             const body = cmd.replace(/\r?\n/g, '\r').replace(/\r+$/, '');
             const wrapped = body + '\rprintf "\\033]9999;AI' + token + ';%s\\007" "$?"\r';
             sendInput(s, wrapped);
         });
+    }
+
+    /** 停止当前 AI 请求/命令：中止网络请求，向终端发送 Ctrl+C，未执行的后续命令标记跳过 */
+    function stopAi(s) {
+        if (!s) return;
+        s.ai.stopRequested = true;
+        if (s.ai.controller) {
+            try {
+                s.ai.controller.abort();
+            } catch (_) {}
+            s.ai.controller = null;
+        }
+        if (s.ai.watch) {
+            const w = s.ai.watch;
+            s.ai.watch = null;
+            clearTimeout(w.timer);
+            sendInput(s, '\x03');
+            w.resolve({ code: null, cancelled: true, output: w.output() });
+        }
+        updateAiEnv();
+    }
+
+    /** 轻量、安全的 AI 文本渲染：只处理代码块、行内代码与加粗，全部用 DOM 节点构建 */
+    function appendInline(parent, line) {
+        const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+        let last = 0;
+        let m;
+        while ((m = re.exec(line))) {
+            if (m.index > last) parent.appendChild(document.createTextNode(line.slice(last, m.index)));
+            const tok = m[0];
+            if (tok.startsWith('**')) parent.appendChild(el('strong', { text: tok.slice(2, -2) }));
+            else parent.appendChild(el('code', { class: 'ai-inline-code', text: tok.slice(1, -1) }));
+            last = re.lastIndex;
+        }
+        if (last < line.length) parent.appendChild(document.createTextNode(line.slice(last)));
+    }
+
+    function renderAiText(container, text) {
+        const raw = String(text || '').replace(/\r/g, '');
+        container.textContent = '';
+        const appendPlain = (chunk) => {
+            for (const line of chunk.split('\n')) {
+                const div = el('div', { class: 'ai-line' + (line.trim() ? '' : ' blank') });
+                if (line.trim()) appendInline(div, line);
+                container.appendChild(div);
+            }
+        };
+        const re = /```[^\n`]*\n?([\s\S]*?)```/g;
+        let last = 0;
+        let m;
+        while ((m = re.exec(raw))) {
+            if (m.index > last) appendPlain(raw.slice(last, m.index));
+            container.appendChild(el('pre', { class: 'ai-pre' }, [el('code', { text: m[1].replace(/\n$/, '') })]));
+            last = re.lastIndex;
+        }
+        if (last < raw.length) appendPlain(raw.slice(last));
+    }
+
+    /** 取最近一次已执行完成的 AI 命令结果，作为下一轮对话的上下文 */
+    function lastAiResult(s) {
+        const list = (s && s.ai && s.ai.messages) || [];
+        for (let i = list.length - 1; i >= 0; i--) {
+            const m = list[i];
+            if (m.role !== 'assistant' || !m.commands || !m.execResults) continue;
+            for (let j = m.commands.length - 1; j >= 0; j--) {
+                const r = m.execResults[j];
+                if (r && r.state && r.state !== 'running') {
+                    return {
+                        command: m.commands[j],
+                        code: r.code == null ? null : r.code,
+                        state: r.state,
+                        output: String(r.output || '').slice(-2000),
+                    };
+                }
+            }
+        }
+        return null;
     }
 
     async function loadAiStatus() {
@@ -1024,6 +1169,7 @@ export function createTerminalView(cfg) {
         const hintEl = $('#ai-env-hint');
         const modelEl = $('#ai-model');
         const sendBtn = $('#ai-send');
+        const stopBtn = $('#ai-stop');
         const s = active();
         if (osEl) {
             if (!s) {
@@ -1036,7 +1182,13 @@ export function createTerminalView(cfg) {
                 else if (s.os.system) bits.push('未检测到包管理器');
                 if (s.os.system) bits.push(s.os.isRoot ? 'root' : '非 root');
                 osEl.textContent = bits.filter(Boolean).join(' · ');
-                osEl.title = '自动识别的系统环境' + (s.os.id ? '（id=' + s.os.id + (s.os.arch ? '，' + s.os.arch : '') + '）' : '');
+                const extra = [];
+                if (s.os.id) extra.push('id=' + s.os.id);
+                if (s.os.arch) extra.push(s.os.arch);
+                if (s.os.hostname) extra.push('主机名 ' + s.os.hostname);
+                if (s.os.system) extra.push(s.os.hasSystemd ? 'systemd 可用' : '无 systemd');
+                if (s.os.system) extra.push(s.os.hasSudo ? 'sudo 可用' : '无 sudo');
+                osEl.title = '自动识别的系统环境' + (extra.length ? '（' + extra.join('，') + '）' : '');
             } else if (s.status === 'ready') {
                 osEl.textContent = '正在识别系统…';
                 osEl.title = '';
@@ -1056,7 +1208,8 @@ export function createTerminalView(cfg) {
                 hintEl.classList.remove('warn');
             }
         }
-        if (sendBtn) sendBtn.disabled = !!(st && !st.configured) || !s || s.ai.busy;
+        if (sendBtn) sendBtn.disabled = !!(st && !st.configured) || !s || s.ai.busy || s.ai.executing;
+        if (stopBtn) stopBtn.hidden = !s || !(s.ai.busy || s.ai.executing);
     }
 
     function aiExecStatusText(r) {
@@ -1065,6 +1218,7 @@ export function createTerminalView(cfg) {
         if (r.state === 'done') return '完成（退出码 0）';
         if (r.state === 'failed') return '失败' + (r.code != null ? '（退出码 ' + r.code + '）' : '');
         if (r.state === 'timeout') return '超时（命令可能仍在运行）';
+        if (r.state === 'stopped') return '已停止';
         if (r.state === 'skipped') return '已跳过';
         return '';
     }
@@ -1107,7 +1261,11 @@ export function createTerminalView(cfg) {
             if (m.pending) {
                 bubble.appendChild(el('div', { class: 'ai-typing' }, [el('i'), el('i'), el('i'), el('span', { text: m.text || 'AI 正在分析…' })]));
             } else {
-                if (m.text) bubble.appendChild(el('div', { class: 'ai-text', text: m.text }));
+                if (m.text) {
+                    const textBox = el('div', { class: 'ai-text' });
+                    renderAiText(textBox, m.text);
+                    bubble.appendChild(textBox);
+                }
                 if (m.risk && m.commands && m.commands.length) {
                     const label = m.risk === 'high' ? '高风险' : m.risk === 'medium' ? '中风险' : '低风险';
                     bubble.appendChild(el('span', { class: 'ai-risk ' + m.risk, text: label }));
@@ -1116,40 +1274,70 @@ export function createTerminalView(cfg) {
             wrap.appendChild(bubble);
             if (!m.pending && m.commands && m.commands.length) {
                 const cmds = el('div', { class: 'ai-cmds' });
+                let failedIdx = -1;
                 m.commands.forEach((cmd, ci) => {
                     const r = (m.execResults && m.execResults[ci]) || null;
-                    cmds.appendChild(
-                        el('div', { class: 'ai-cmd' + (r && r.state ? ' ' + r.state : '') }, [
-                            el('div', { class: 'ai-cmd-head' }, [
-                                el('span', { class: 'ai-cmd-no', text: '命令 ' + (ci + 1) }),
-                                el('span', { class: 'ai-cmd-state', text: aiExecStatusText(r) }),
-                                el('button', { type: 'button', class: 'ai-mini', text: '复制', 'data-ai-act': 'copy', 'data-msg': String(mi), 'data-cmd': String(ci) }),
-                                el('button', {
-                                    type: 'button',
-                                    class: 'ai-mini primary',
-                                    text: r && r.state === 'running' ? '执行中' : '执行',
-                                    'data-ai-act': 'run',
-                                    'data-msg': String(mi),
-                                    'data-cmd': String(ci),
-                                }),
-                            ]),
-                            el('code', { class: 'ai-cmd-code', text: cmd }),
-                        ])
-                    );
+                    if (r && (r.state === 'failed' || r.state === 'timeout')) failedIdx = ci;
+                    const box = el('div', { class: 'ai-cmd' + (r && r.state ? ' ' + r.state : '') }, [
+                        el('div', { class: 'ai-cmd-head' }, [
+                            el('span', { class: 'ai-cmd-no', text: '命令 ' + (ci + 1) }),
+                            el('span', { class: 'ai-cmd-state', text: aiExecStatusText(r) }),
+                            el('button', { type: 'button', class: 'ai-mini', text: '复制', 'data-ai-act': 'copy', 'data-msg': String(mi), 'data-cmd': String(ci) }),
+                            el('button', {
+                                type: 'button',
+                                class: 'ai-mini primary',
+                                text: r && r.state === 'running' ? '执行中' : '执行',
+                                'data-ai-act': 'run',
+                                'data-msg': String(mi),
+                                'data-cmd': String(ci),
+                            }),
+                        ]),
+                        el('code', { class: 'ai-cmd-code', text: cmd }),
+                    ]);
+                    if (r && r.output) {
+                        box.appendChild(
+                            el('details', { class: 'ai-out' }, [
+                                el('summary', { text: '输出（' + r.output.length + ' 字）' }),
+                                el('pre', { text: r.output.slice(-4000) }),
+                            ])
+                        );
+                    }
+                    cmds.appendChild(box);
                 });
                 wrap.appendChild(cmds);
+                if (failedIdx >= 0 && !s.ai.busy && !s.ai.executing) {
+                    wrap.appendChild(
+                        el('div', { class: 'ai-cmd-actions' }, [
+                            el('button', {
+                                type: 'button',
+                                class: 'ai-mini primary',
+                                text: '让 AI 分析失败原因',
+                                'data-ai-act': 'diagnose',
+                                'data-msg': String(mi),
+                            }),
+                        ])
+                    );
+                }
             }
             if (!m.pending && m.role !== 'error') {
                 const meta = [];
                 if (m.model) meta.push(m.model);
                 if (m.execState === 'running') meta.push('正在终端中执行…');
                 if (m.execState === 'done') meta.push('命令执行结束');
+                if (m.execState === 'stopped') meta.push('已停止执行');
                 if (m.execError) meta.push(m.execError);
                 if (meta.length) wrap.appendChild(el('div', { class: 'ai-meta', text: meta.join(' · ') }));
             }
             box.appendChild(wrap);
         });
         box.scrollTop = box.scrollHeight;
+    }
+
+    function resultFromRun(r) {
+        const output = (r && r.output) || '';
+        if (r && r.cancelled) return { state: 'stopped', code: null, output };
+        if (r && r.timeout) return { state: 'timeout', code: null, output };
+        return { state: r && r.code === 0 ? 'done' : 'failed', code: r ? r.code : null, output };
     }
 
     async function runSingleAiCommand(s, msg, ci) {
@@ -1161,15 +1349,17 @@ export function createTerminalView(cfg) {
             toast('已有 AI 命令正在执行，请稍候');
             return;
         }
+        s.ai.stopRequested = false;
         s.ai.executing = true;
         msg.execResults = msg.execResults || [];
         msg.execResults[ci] = { state: 'running' };
         renderAiMessages();
+        updateAiEnv();
         try {
-            const r = await runInTerminal(s, msg.commands[ci], 300000);
-            msg.execResults[ci] = r.timeout ? { state: 'timeout', code: null } : { state: r.code === 0 ? 'done' : 'failed', code: r.code };
+            const r = await runInTerminal(s, msg.commands[ci], AI_CMD_TIMEOUT);
+            msg.execResults[ci] = resultFromRun(r);
         } catch (e) {
-            msg.execResults[ci] = { state: 'failed', code: null };
+            msg.execResults[ci] = { state: 'failed', code: null, output: '' };
             toast(String((e && e.message) || e), 'err');
         } finally {
             s.ai.executing = false;
@@ -1188,24 +1378,27 @@ export function createTerminalView(cfg) {
         msg.execState = 'running';
         msg.execResults = [];
         renderAiMessages();
+        updateAiEnv();
         try {
             for (let i = 0; i < msg.commands.length; i++) {
-                msg.execResults[i] = { state: 'running' };
-                renderAiMessages();
-                const r = await runInTerminal(s, msg.commands[i], 300000);
-                if (r.timeout) {
-                    msg.execResults[i] = { state: 'timeout', code: null };
-                    for (let j = i + 1; j < msg.commands.length; j++) msg.execResults[j] = { state: 'skipped' };
+                if (s.ai.stopRequested) {
+                    for (let j = i; j < msg.commands.length; j++) msg.execResults[j] = { state: 'skipped' };
+                    msg.execState = 'stopped';
                     break;
                 }
-                msg.execResults[i] = { state: r.code === 0 ? 'done' : 'failed', code: r.code };
-                if (r.code !== 0) {
-                    // 某一步失败就停下，避免后续命令在错误的状态上继续执行
+                msg.execResults[i] = { state: 'running' };
+                renderAiMessages();
+                const r = await runInTerminal(s, msg.commands[i], AI_CMD_TIMEOUT);
+                const res = resultFromRun(r);
+                msg.execResults[i] = res;
+                if (res.state !== 'done') {
+                    // 超时 / 被停止 / 失败都停下，避免后续命令在错误的状态上继续执行
                     for (let j = i + 1; j < msg.commands.length; j++) msg.execResults[j] = { state: 'skipped' };
+                    if (res.state === 'stopped' || s.ai.stopRequested) msg.execState = 'stopped';
                     break;
                 }
             }
-            msg.execState = 'done';
+            if (!msg.execState || msg.execState === 'running') msg.execState = 'done';
         } catch (e) {
             msg.execState = 'failed';
             msg.execError = String((e && e.message) || e);
@@ -1238,6 +1431,7 @@ export function createTerminalView(cfg) {
         }
         const input = $('#ai-input');
         if (input) input.value = '';
+        s.ai.stopRequested = false;
         s.ai.messages.push({ role: 'user', text });
         const pending = { role: 'assistant', pending: true, text: '正在识别系统并分析…' };
         s.ai.messages.push(pending);
@@ -1249,16 +1443,20 @@ export function createTerminalView(cfg) {
             sendBtn.disabled = true;
             sendBtn.textContent = '分析中';
         }
+        const controller = new AbortController();
+        s.ai.controller = controller;
         try {
             const os = await ensureOs(s);
             const includeOut = $('#ai-include-output') && $('#ai-include-output').checked;
             const lastOutput = includeOut ? allBufferText(s).slice(-2000) : '';
+            const lastResult = lastAiResult(s);
             const body = {
                 message: text,
                 history: s.ai.history.slice(-12),
-                context: { host: s.host || '', username: s.username || '', os: aiOsContext(os), lastOutput },
+                context: { host: s.host || '', username: s.username || '', os: aiOsContext(os), lastOutput, lastResult },
             };
-            const res = await api('/api/ai/chat', { method: 'POST', body });
+            const res = await api('/api/ai/chat', { method: 'POST', body, signal: controller.signal });
+            if (s.ai.controller === controller) s.ai.controller = null;
             pending.pending = false;
             pending.text = res.reply || '（没有返回说明）';
             pending.commands = Array.isArray(res.commands) ? res.commands : [];
@@ -1271,7 +1469,7 @@ export function createTerminalView(cfg) {
             });
             if (s.ai.history.length > 24) s.ai.history = s.ai.history.slice(-24);
             renderAiMessages();
-            if (pending.commands.length) {
+            if (pending.commands.length && !s.ai.stopRequested) {
                 const auto = $('#ai-auto') && $('#ai-auto').checked;
                 if (auto && pending.risk === 'high') {
                     toast('AI 判断该操作风险较高，已暂停自动执行，请确认后手动点击「执行」', 'err');
@@ -1280,9 +1478,14 @@ export function createTerminalView(cfg) {
                 }
             }
         } catch (e) {
+            if (s.ai.controller === controller) s.ai.controller = null;
             pending.pending = false;
-            pending.role = 'error';
-            pending.text = (e && e.message) || 'AI 请求失败';
+            if (e && e.name === 'AbortError') {
+                pending.text = s.ai.stopRequested ? '已停止本次请求。' : '请求已取消。';
+            } else {
+                pending.role = 'error';
+                pending.text = (e && e.message) || 'AI 请求失败';
+            }
             renderAiMessages();
         } finally {
             s.ai.busy = false;
@@ -1304,8 +1507,28 @@ export function createTerminalView(cfg) {
         }
         if (!s) return;
         const mi = Number(btn.getAttribute('data-msg'));
-        const ci = Number(btn.getAttribute('data-cmd'));
         const msg = s.ai.messages[mi];
+        if (act === 'diagnose') {
+            if (!msg || !msg.commands || !msg.execResults) return;
+            let idx = -1;
+            msg.execResults.forEach((r, i) => {
+                if (r && (r.state === 'failed' || r.state === 'timeout')) idx = i;
+            });
+            if (idx < 0) return;
+            const r = msg.execResults[idx];
+            const out = r.output ? r.output.slice(-2500) : '（无输出）';
+            const codeTxt = r.code == null ? (r.state === 'timeout' ? '超时' : '未知') : String(r.code);
+            const prompt =
+                '【AI 诊断】上一条命令执行失败，请分析原因并给出修复命令。\n命令：' +
+                msg.commands[idx] +
+                '\n退出码：' +
+                codeTxt +
+                '\n输出：\n' +
+                out;
+            sendAiMessage(prompt);
+            return;
+        }
+        const ci = Number(btn.getAttribute('data-cmd'));
         if (!msg || !msg.commands || !msg.commands[ci]) return;
         if (act === 'copy') {
             try {
@@ -1725,7 +1948,17 @@ export function createTerminalView(cfg) {
             sftpSeq: 0,
             execPending: new Map(),
             execSeq: 0,
-            ai: { messages: [], history: [], busy: false, executing: false, watch: null, carry: new Uint8Array(0), osPromise: null },
+            ai: {
+                messages: [],
+                history: [],
+                busy: false,
+                executing: false,
+                stopRequested: false,
+                controller: null,
+                watch: null,
+                carry: new Uint8Array(0),
+                osPromise: null,
+            },
         };
         state.sessions.push(s);
         renderTabs();
@@ -1937,6 +2170,7 @@ export function createTerminalView(cfg) {
         on('#btn-dup', 'click', duplicate);
         on('#btn-ai', 'click', () => toggleAiPanel());
         on('#ai-close', 'click', () => toggleAiPanel(false));
+        on('#ai-stop', 'click', () => stopAi(active()));
         on('#ai-clear', 'click', () => {
             const s = active();
             if (!s) return;

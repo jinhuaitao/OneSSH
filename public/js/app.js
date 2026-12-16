@@ -1761,6 +1761,19 @@ function openSettings() {
         sizeVal.textContent = sizeIn.value + ' px';
     });
     const recordIn = el('input', { type: 'checkbox', checked: !!state.settings.record });
+    const aiBox = el('div', { class: 'muted-sm', text: 'AI 助手：正在检查配置…' });
+    api('/api/ai/status')
+        .then((st) => {
+            if (st && st.configured) {
+                aiBox.textContent = 'AI 助手：已配置（模型 ' + st.model + '），在终端页点「AI」即可使用';
+            } else {
+                const miss = st && st.missing && st.missing.length ? st.missing : ['API_KEY', 'API_URL', 'MODEL'];
+                aiBox.textContent = 'AI 助手：未配置，请在 Worker 环境变量中设置 ' + miss.join('、');
+            }
+        })
+        .catch(() => {
+            aiBox.textContent = 'AI 助手：无法获取配置状态';
+        });
 
     const curIn = el('input', { type: 'password', autocomplete: 'current-password', name: 'cur-password' });
     const nextIn = el('input', { type: 'password', autocomplete: 'new-password', name: 'next-password', placeholder: '至少 10 位' });
@@ -1775,6 +1788,7 @@ function openSettings() {
             el('div', { style: 'display:flex;align-items:center;gap:10px' }, [sizeIn, sizeVal]),
         ]),
         el('label', { class: 'check' }, [recordIn, el('span', { text: '默认录制会话输出（加密后保存在 R2，可随时回看）' })]),
+        aiBox,
         knownFoldSection(),
         totpSettingsSection(),
         el('hr', { style: 'border:0;border-top:1px solid #f0ebe2;margin:2px 0' }),
