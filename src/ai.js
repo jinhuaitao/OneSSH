@@ -161,18 +161,20 @@ export function buildMessages(input) {
     lines.push('');
     lines.push('规则：');
     lines.push('1. 用户说「安装 nginx」这类需求时，直接按上面识别出的系统给出安装命令，不要反问，也不要只给步骤说明。');
-    lines.push('2. 安装/更新命令必须非交互：apt 用 DEBIAN_FRONTEND=noninteractive 和 -y；dnf/yum 用 -y；apk 用 --no-cache；pacman 用 --noconfirm；zypper 用 -y。');
-    lines.push('3. 按系统选择包管理器：Debian/Ubuntu 用 apt-get；RHEL/CentOS/Rocky/Alma/Fedora 用 dnf（没有 dnf 再用 yum）；Alpine 用 apk；Arch 用 pacman；openSUSE 用 zypper。');
-    lines.push('4. 安装/配置类任务完成后，追加一条验证命令（如 nginx -v、systemctl is-active nginx 或 curl -I http://127.0.0.1），让用户直接看到结果。');
-    lines.push('5. 只有 systemd 可用时才用 systemctl enable --now 启动并设为开机自启；不可用时改用 service 命令或直接启动进程。');
-    lines.push('6. 命令会由终端按顺序自动执行，每条命令必须是单行、可直接在交互式 shell 中运行；不要使用 vim、less 等需要人工交互的命令。');
-    lines.push('7. 如果「最近一次 AI 命令执行结果」显示命令失败，先根据退出码和输出定位原因，再给出修复命令，不要重复执行同一条会失败的命令。');
-    lines.push('8. 破坏性或不可逆操作（rm -rf、mkfs、dd 写盘、shutdown、reboot、清空磁盘等）必须把 risk 设为 high。');
-    lines.push('9. 只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外文字，格式如下：');
+    lines.push('2. 【命令要简单】优先用最短的等价写法，一条命令只做一件事；通常 1~2 条命令即可，非必要不要超过 3 条。例如在 Ubuntu 上安装 nginx，只需给一条 "apt-get install -y nginx"（非 root 时加 sudo），不要默认先 update，也不要追加一堆验证/检查命令。');
+    lines.push('3. 禁止复杂写法：不要用 bash -c、heredoc（<<）、多行脚本、函数、循环、复杂引号嵌套、管道拼装、重定向写文件，也不要用 command -v ... || ... 之类的多包管理器 fallback 链；系统已经识别好，直接选正确的包管理器。');
+    lines.push('4. 不要默认先 update 软件源，也不要默认追加 systemctl enable --now、nginx -t、curl 等额外步骤；只有安装失败、用户明确要求或确实必要时才加。');
+    lines.push('5. 安装命令保持非交互即可：apt 用 -y（不需要额外叠加 DEBIAN_FRONTEND=... 等长前缀）；dnf/yum 用 -y；apk 用 --no-cache；pacman 用 --noconfirm；zypper 用 -y。');
+    lines.push('6. 按系统选择包管理器：Debian/Ubuntu 用 apt-get；RHEL/CentOS/Rocky/Alma/Fedora 用 dnf（没有 dnf 再用 yum）；Alpine 用 apk；Arch 用 pacman；openSUSE 用 zypper。');
+    lines.push('7. 只有 systemd 可用且确实需要启动/开机自启时，才单独给一条简短的 systemctl 命令，不要和安装命令用 && 串在一起。');
+    lines.push('8. 每条命令必须是单行、可直接在交互式 shell 中运行；不要使用 vim、less、top 等需要人工交互的命令。');
+    lines.push('9. 如果「最近一次 AI 命令执行结果」显示命令失败，先根据退出码和输出定位原因，再给出修复命令，不要重复执行同一条会失败的命令。');
+    lines.push('10. 破坏性或不可逆操作（rm -rf、mkfs、dd 写盘、shutdown、reboot、清空磁盘等）必须把 risk 设为 high。');
+    lines.push('11. 只输出一个 JSON 对象，不要输出 Markdown 代码块或任何额外文字，格式如下：');
     lines.push('{"reply":"给用户的简短中文说明","commands":["命令1","命令2"],"risk":"low|medium|high"}');
-    lines.push('10. 如果不需要执行命令（纯问答），commands 返回空数组 []。');
+    lines.push('12. 如果不需要执行命令（纯问答），commands 返回空数组 []。');
     if (mode === 'readonly') {
-        lines.push('11. 【只读模式】当前处于只读模式：只允许输出只读诊断命令（如 ls、cat、grep、find、df、du、free、ps、ss、uptime、systemctl status、journalctl、nginx -t 等）；禁止任何修改类命令（安装/卸载、rm、mv、cp、写文件、重定向写入、sed -i、chmod、chown、systemctl start/stop/restart/enable/disable、重启服务等）。如果用户要求修改系统，commands 返回空数组，并在 reply 中说明需要关闭只读模式。只读命令的 risk 设为 low。');
+        lines.push('13. 【只读模式】当前处于只读模式：只允许输出只读诊断命令（如 ls、cat、grep、find、df、du、free、ps、ss、uptime、systemctl status、journalctl、nginx -t 等）；禁止任何修改类命令（安装/卸载、rm、mv、cp、写文件、重定向写入、sed -i、chmod、chown、systemctl start/stop/restart/enable/disable、重启服务等）。如果用户要求修改系统，commands 返回空数组，并在 reply 中说明需要关闭只读模式。只读命令的 risk 设为 low。');
     }
 
     const messages = [{ role: 'system', content: lines.join('\n') }];
@@ -286,6 +288,33 @@ export function parseAiReply(text) {
     return finalize(reply, sanitizeCommands(cmds), '');
 }
 
+/* ------------------------------------------------------------- 命令简化 */
+
+/**
+ * 把模型给出的命令做保守简化（只处理等价且明显冗余的写法）：
+ * - 去掉 apt 命令前多余的 DEBIAN_FRONTEND=noninteractive 前缀（有 -y 即可）；
+ * - 已是 root 时去掉行首多余的 sudo（保留 sudo -u 等用法）。
+ * 导出以便单测。
+ */
+export function simplifyCommands(commands, context) {
+    const ctx = context && typeof context === 'object' ? context : {};
+    const os = ctx.os && typeof ctx.os === 'object' ? ctx.os : {};
+    const isRoot = os.isRoot === true;
+    return (Array.isArray(commands) ? commands : [])
+        .map((raw) => {
+            let cmd = String(raw || '').trim();
+            if (!cmd) return '';
+            if (/^(sudo\s+)?(?:export\s+)?DEBIAN_FRONTEND=noninteractive\s+(?=(?:sudo\s+)?(?:apt-get|apt|dpkg)\b)/i.test(cmd)) {
+                cmd = cmd.replace(/^(sudo\s+)?(?:export\s+)?DEBIAN_FRONTEND=noninteractive\s+/i, '$1');
+            }
+            if (isRoot && /^sudo\s+(?!-)/.test(cmd)) {
+                cmd = cmd.replace(/^sudo\s+/, '');
+            }
+            return cmd.trim();
+        })
+        .filter(Boolean);
+}
+
 /* ------------------------------------------------------------- 命令预检 */
 
 const PKG_FAMILY = {
@@ -383,7 +412,7 @@ export function preflightCommands(commands, context, mode) {
     // 2) 缺少非交互参数，自动执行可能停在确认提示
     for (const cmd of list) {
         if (/\bapt(?:-get)?\s+(?:install|upgrade|dist-upgrade|full-upgrade)\b/.test(cmd) && !/(?:\s|^)-y(?:\s|$)|--yes|--assume-yes/.test(cmd)) {
-            add('non_interactive', 'apt 安装/升级命令缺少 -y（建议同时加 DEBIAN_FRONTEND=noninteractive），可能停在确认提示', true);
+            add('non_interactive', 'apt 安装/升级命令缺少 -y，可能停在确认提示', true);
         }
         if (/\b(?:dnf|yum)\s+(?:install|update|upgrade|groupinstall)\b/.test(cmd) && !/(?:\s|^)-y(?:\s|$)|--assumeyes/.test(cmd)) {
             add('non_interactive', 'dnf/yum 安装命令缺少 -y，可能停在确认提示', true);
@@ -528,6 +557,7 @@ export async function aiChat(env, input) {
         throw new AiError(502, 'ai_empty', 'AI 没有返回内容');
     }
     const out = parseAiReply(content);
+    out.commands = simplifyCommands(out.commands, input && input.context);
     const warnings = preflightCommands(out.commands, input && input.context, input && input.mode);
     const rawUsage = data && data.usage && typeof data.usage === 'object' ? data.usage : null;
     const usage = rawUsage

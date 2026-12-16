@@ -16,6 +16,7 @@ import {
     parseAiReply,
     assessRisk,
     preflightCommands,
+    simplifyCommands,
     aiChat,
     AiError,
 } from '../src/ai.js';
@@ -271,7 +272,10 @@ test('提示词：包含主机名、systemd/sudo 能力与最近一次命令执�
     assert.match(sys, /apt-get install -y nginx/);
     assert.match(sys, /退出码：100/);
     assert.match(sys, /lock-frontend/);
-    assert.match(sys, /验证命令/);
+    assert.match(sys, /命令要简单/);
+    assert.match(sys, /最短的等价写法/);
+    assert.match(sys, /不要默认先 update/);
+    assert.match(sys, /不要用 bash -c/);
 });
 
 test('解析：命令列表支持对象形式 [{ command, description }]', () => {
@@ -305,6 +309,24 @@ test('风险：破坏性命令强制 high，覆盖模型自报的 low', () => {
     assert.equal(assessRisk(['echo hello'], 'high'), 'high');
     assert.equal(assessRisk(['echo hello'], 'low'), 'low');
     assert.equal(assessRisk(['apt-get install -y nginx'], 'low'), 'medium');
+});
+
+test('命令简化：去掉冗余 DEBIAN_FRONTEND 前缀与 root 下多余 sudo', () => {
+    const root = { os: { isRoot: true } };
+    assert.deepEqual(simplifyCommands(['DEBIAN_FRONTEND=noninteractive apt-get install -y nginx'], root), ['apt-get install -y nginx']);
+    assert.deepEqual(simplifyCommands(['sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nginx'], root), ['apt-get install -y nginx']);
+    assert.deepEqual(simplifyCommands(['DEBIAN_FRONTEND=noninteractive sudo apt-get install -y nginx'], root), ['apt-get install -y nginx']);
+    assert.deepEqual(simplifyCommands(['sudo apt-get install -y nginx'], root), ['apt-get install -y nginx']);
+    // sudo -u 等用法不能误删
+    assert.deepEqual(simplifyCommands(['sudo -u www-data ls /var/www'], root), ['sudo -u www-data ls /var/www']);
+
+    const nonRoot = { os: { isRoot: false } };
+    assert.deepEqual(simplifyCommands(['sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nginx'], nonRoot), [
+        'sudo apt-get install -y nginx',
+    ]);
+    assert.deepEqual(simplifyCommands(['echo hi'], nonRoot), ['echo hi']);
+    // 非 apt 命令前的环境变量前缀保持原样
+    assert.deepEqual(simplifyCommands(['FOO=bar make install'], nonRoot), ['FOO=bar make install']);
 });
 
 /* ------------------------------------------------------------- 命令预检 */
@@ -477,6 +499,7 @@ test('AI 对话接口：把系统信息发给模型，返回命令并自动评�
     assert.equal(r.json.ok, true);
     assert.equal(r.json.reply, '检测到 Ubuntu，使用 apt 安装 nginx 并启动服务。');
     assert.equal(r.json.commands.length, 3);
+    assert.equal(r.json.commands[1], 'apt-get install -y nginx', '冗余的 DEBIAN_FRONTEND 前缀应被简化掉');
     assert.equal(r.json.risk, 'medium');
     assert.deepEqual(r.json.warnings, [], '与系统匹配的安装命令不应产生预检警告');
     assert.equal(r.json.model, 'test-model');
