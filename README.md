@@ -116,7 +116,7 @@ npx wrangler secret put WEBSSH_SETUP_TOKEN   # 必须设置，否则拒绝初始
 终端页顶部的 **AI** 按钮会打开侧边 AI 面板。直接用自然语言描述需求（例如「安装 nginx」），WebSSH 会：
 
 1. **自动识别系统**：通过 SSH 执行探测，读取 `uname`、`/etc/os-release`、主机名、当前用户 UID、`systemd` / `sudo` 是否可用与可用包管理器（`apt-get / dnf / yum / apk / pacman / zypper`）；
-2. **交给 AI 生成命令**：把系统信息、最近一次命令执行结果（如有）与你的需求发给 OpenAI 兼容接口，要求返回结构化 JSON（说明 + 命令列表 + 风险等级）；提示词要求命令尽量简短直接（通常 1~2 条、不默认 `update`、不追加多余验证/复杂脚本）；服务端还会保守简化冗余写法（去掉 apt 前多余的 `DEBIAN_FRONTEND=noninteractive`、root 下多余的 `sudo`）；
+2. **交给 AI 生成命令**：把系统信息、最近一次命令执行结果（如有）与你的需求发给 OpenAI 兼容接口，要求返回结构化 JSON（说明 + 命令列表 + 风险等级）；提示词要求命令尽量简短直接（通常 1~2 条、不默认 `update`、不追加多余验证/复杂脚本）；提示词内置简化示例（如 Ubuntu 安装 nginx 只需 `sudo apt-get install -y nginx`）；服务端还会保守简化冗余写法（展开 `sh -c`/`bash -c` 包装、把顶层 `a && b` 长链拆成逐条短命令、去掉 apt 前多余的 `DEBIAN_FRONTEND=noninteractive`、root 下多余的 `sudo`）；
 3. **自动执行并回传结果**：默认把命令依次发送到当前交互式终端执行，每条命令都有状态、退出码与可展开的输出；某一步失败会停下，后续命令标记为「已跳过」，并出现 **「让 AI 分析失败原因」** 按钮，一键把失败命令、退出码与输出发回 AI 生成修复命令；下一轮对话也会自动带上最近一次执行结果。
 
 面板顶部会显示识别出的系统、包管理器与是否 root（例如 `Ubuntu 22.04.3 LTS · apt-get · root`），底部可勾选：
@@ -214,7 +214,7 @@ SSH 协议栈自研（`src/ssh/`），只用 WebCrypto：`curve25519-sha256` 与
 ```bash
 npm install
 npx wrangler dev        # http://127.0.0.1:8787
-npm test                # 236 个用例，无需 Cloudflare / sshd / 浏览器
+npm test                # 238 个用例，无需 Cloudflare / sshd / 浏览器
 npm run test:e2e        # 6 个用例，ssh2 起真实本地 sshd（与 npm test 里的同款用例单独跑）
 npm run deploy          # wrangler deploy --keep-vars，需先 wrangler login
 ```

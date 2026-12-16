@@ -329,6 +329,44 @@ test('命令简化：去掉冗余 DEBIAN_FRONTEND 前缀与 root 下多余 sudo'
     assert.deepEqual(simplifyCommands(['FOO=bar make install'], nonRoot), ['FOO=bar make install']);
 });
 
+test('提示词：包含简化命令示例（few-shot）', () => {
+    const sys = buildMessages({ message: '安装 nginx' })[0].content;
+    assert.match(sys, /输出示例/);
+    assert.match(sys, /sudo apt-get install -y nginx/);
+    assert.match(sys, /apk add --no-cache nginx/);
+    assert.match(sys, /df -h/);
+    assert.match(sys, /systemctl is-active nginx/);
+});
+
+test('命令简化：展开 shell -c 包装并拆分顶层 && 链，复杂结构不拆', () => {
+    const root = { os: { isRoot: true } };
+    const nonRoot = { os: { isRoot: false } };
+    assert.deepEqual(simplifyCommands(['apt-get update && apt-get install -y nginx'], nonRoot), [
+        'apt-get update',
+        'apt-get install -y nginx',
+    ]);
+    assert.deepEqual(simplifyCommands(["sh -c 'apt-get install -y nginx'"], nonRoot), ['apt-get install -y nginx']);
+    assert.deepEqual(simplifyCommands(["sudo sh -c 'apt-get update && apt-get install -y nginx'"], nonRoot), [
+        'sudo apt-get update',
+        'sudo apt-get install -y nginx',
+    ]);
+    assert.deepEqual(simplifyCommands(["sudo bash -c 'apt-get update && apt-get install -y nginx'"], root), [
+        'apt-get update',
+        'apt-get install -y nginx',
+    ]);
+    // 含 ||、管道、分号、引号内 && 时保持原样
+    assert.deepEqual(simplifyCommands(['apt-get update || true'], nonRoot), ['apt-get update || true']);
+    assert.deepEqual(simplifyCommands(['echo "a && b"'], nonRoot), ['echo "a && b"']);
+    assert.deepEqual(simplifyCommands(['ps aux | grep nginx && echo ok'], nonRoot), ['ps aux | grep nginx && echo ok']);
+    assert.deepEqual(simplifyCommands(['cd /tmp; ls'], nonRoot), ['cd /tmp; ls']);
+    // 带 sudo 且内部是复杂结构时不展开
+    assert.deepEqual(simplifyCommands(["sudo sh -c 'a || b'"], nonRoot), ["sudo sh -c 'a || b'"]);
+    // 超过单条上限时截断
+    const many = ['apt-get update && apt-get install -y nginx && systemctl restart nginx && nginx -v'];
+    const out = simplifyCommands(many, nonRoot);
+    assert.equal(out.length, 4);
+});
+
 /* ------------------------------------------------------------- 命令预检 */
 
 test('预检：与系统匹配的非交互安装命令不产生警告', () => {

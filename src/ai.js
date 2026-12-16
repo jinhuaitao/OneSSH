@@ -159,6 +159,12 @@ export function buildMessages(input) {
         }
     }
     lines.push('');
+    lines.push('输出示例（仅示意，按实际识别到的系统调整，命令要短）：');
+    lines.push('- 用户：安装 nginx（Ubuntu，非 root，有 sudo）→ {"reply":"用 apt 安装 nginx","commands":["sudo apt-get install -y nginx"],"risk":"medium"}');
+    lines.push('- 用户：安装 nginx（Alpine，root）→ {"reply":"用 apk 安装 nginx","commands":["apk add --no-cache nginx"],"risk":"medium"}');
+    lines.push('- 用户：查看磁盘占用 → {"reply":"查看磁盘使用情况","commands":["df -h"],"risk":"low"}');
+    lines.push('- 用户：nginx 是否在运行 → {"reply":"检查 nginx 服务状态","commands":["systemctl is-active nginx"],"risk":"low"}');
+    lines.push('');
     lines.push('规则：');
     lines.push('1. 用户说「安装 nginx」这类需求时，直接按上面识别出的系统给出安装命令，不要反问，也不要只给步骤说明。');
     lines.push('2. 【命令要简单】优先用最短的等价写法，一条命令只做一件事；通常 1~2 条命令即可，非必要不要超过 3 条。例如在 Ubuntu 上安装 nginx，只需给一条 "apt-get install -y nginx"（非 root 时加 sudo），不要默认先 update，也不要追加一堆验证/检查命令。');
@@ -291,7 +297,82 @@ export function parseAiReply(text) {
 /* ------------------------------------------------------------- 命令简化 */
 
 /**
+ * 把一条命令按顶层 && 拆成多段（尊重引号与转义）。
+ * 遇到 ||、|、;、&、换行、反引号、$(、<< 等复杂结构时不拆，返回 null。
+ */
+function splitAndChain(cmd) {
+    let quote = '';
+    let cur = '';
+    const parts = [];
+    for (let i = 0; i < cmd.length; i++) {
+        const ch = cmd[i];
+        if (quote) {
+            cur += ch;
+            if (ch === '\\' && quote === '"' && i + 1 < cmd.length) {
+                cur += cmd[++i];
+                continue;
+            }
+            if (ch === quote) quote = '';
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            cur += ch;
+            continue;
+        }
+        if (ch === '\\' && i + 1 < cmd.length) {
+            cur += ch + cmd[++i];
+            continue;
+        }
+        if (ch === '&' && cmd[i + 1] === '&') {
+            parts.push(cur.trim());
+            cur = '';
+            i++;
+            continue;
+        }
+        if (ch === '|' || ch === ';' || ch === '&' || ch === '`' || ch === '\n') return null;
+        if (ch === '$' && cmd[i + 1] === '(') return null;
+        if (ch === '<' && cmd[i + 1] === '<') return null;
+        cur += ch;
+    }
+    if (quote) return null;
+    parts.push(cur.trim());
+    if (parts.length < 2) return null;
+    if (parts.some((p) => !p)) return null;
+    return parts;
+}
+
+function unwrapShellC(cmd) {
+    let m = cmd.match(/^(sudo\s+)?(?:ba|z|da)?sh\s+-c\s+'([^']*)'$/);
+    if (!m) m = cmd.match(/^(sudo\s+)?(?:ba|z|da)?sh\s+-c\s+"([^"]*)"$/);
+    if (!m) return cmd;
+    const inner = m[2].trim();
+    if (!inner || /[\n`]|\$\(/.test(inner)) return cmd;
+    if (m[1]) {
+        const parts = splitAndChain(inner);
+        // 带 sudo 的 && 链需要把 sudo 分给每一段，否则语义会变
+        if (!parts) return cmd;
+        return parts.map((p) => (/^sudo\s+/.test(p) ? p : 'sudo ' + p)).join(' && ');
+    }
+    return inner;
+}
+
+function simplifyOneSegment(seg, isRoot) {
+    let cmd = String(seg || '').trim();
+    if (!cmd) return '';
+    // 去掉 apt 命令前多余的 DEBIAN_FRONTEND=noninteractive 前缀（有 -y 即可）
+    if (/^(sudo\s+)?(?:export\s+)?DEBIAN_FRONTEND=noninteractive\s+(?=(?:sudo\s+)?(?:apt-get|apt|dpkg)\b)/i.test(cmd)) {
+        cmd = cmd.replace(/^(sudo\s+)?(?:export\s+)?DEBIAN_FRONTEND=noninteractive\s+/i, '$1');
+    }
+    // 已是 root 时去掉行首多余的 sudo（保留 sudo -u 等用法）
+    if (isRoot && /^sudo\s+(?!-)/.test(cmd)) cmd = cmd.replace(/^sudo\s+/, '');
+    return cmd.trim();
+}
+
+/**
  * 把模型给出的命令做保守简化（只处理等价且明显冗余的写法）：
+ * - 展开 `sh -c '...'` / `bash -c "..."` 包装（复杂结构或无法保证语义时不展开）；
+ * - 把顶层 `a && b` 长链拆成多条短命令（执行器逐条运行、失败即停，语义等价）；
  * - 去掉 apt 命令前多余的 DEBIAN_FRONTEND=noninteractive 前缀（有 -y 即可）；
  * - 已是 root 时去掉行首多余的 sudo（保留 sudo -u 等用法）。
  * 导出以便单测。
@@ -300,19 +381,20 @@ export function simplifyCommands(commands, context) {
     const ctx = context && typeof context === 'object' ? context : {};
     const os = ctx.os && typeof ctx.os === 'object' ? ctx.os : {};
     const isRoot = os.isRoot === true;
-    return (Array.isArray(commands) ? commands : [])
-        .map((raw) => {
-            let cmd = String(raw || '').trim();
-            if (!cmd) return '';
-            if (/^(sudo\s+)?(?:export\s+)?DEBIAN_FRONTEND=noninteractive\s+(?=(?:sudo\s+)?(?:apt-get|apt|dpkg)\b)/i.test(cmd)) {
-                cmd = cmd.replace(/^(sudo\s+)?(?:export\s+)?DEBIAN_FRONTEND=noninteractive\s+/i, '$1');
-            }
-            if (isRoot && /^sudo\s+(?!-)/.test(cmd)) {
-                cmd = cmd.replace(/^sudo\s+/, '');
-            }
-            return cmd.trim();
-        })
-        .filter(Boolean);
+    const out = [];
+    for (const raw of Array.isArray(commands) ? commands : []) {
+        let cmd = String(raw || '').trim();
+        if (!cmd) continue;
+        cmd = unwrapShellC(cmd);
+        const segments = splitAndChain(cmd) || [cmd];
+        for (const seg of segments) {
+            const simplified = simplifyOneSegment(seg, isRoot);
+            if (!simplified) continue;
+            out.push(simplified);
+            if (out.length >= MAX_COMMANDS) return out;
+        }
+    }
+    return out;
 }
 
 /* ------------------------------------------------------------- 命令预检 */
