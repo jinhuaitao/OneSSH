@@ -94,6 +94,7 @@ export function buildMessages(input) {
     lines.push('当前会话环境：');
     lines.push('- 主机：' + (clip(ctx.host, 120) || '未知'));
     lines.push('- 主机名：' + (clip(os.hostname, 120) || '未知'));
+    if (clip(ctx.cwd, 300)) lines.push('- 当前目录：' + clip(ctx.cwd, 300));
     lines.push('- 登录用户：' + (clip(ctx.username, 60) || '未知'));
     lines.push('- 操作系统：' + (osSummary(os) || '尚未识别'));
     lines.push('- 包管理器：' + (pkg ? pkg + (pkgs.length > 1 ? '（可用：' + pkgs.join(' / ') + '）' : '') : '未检测到（可能不是 Linux，或系统信息尚未就绪）'));
@@ -250,9 +251,24 @@ export function parseAiReply(text) {
 
 /* --------------------------------------------------------------- 调用接口 */
 
+const MAX_ATTEMPTS = 2;
+const RETRY_DELAY_MS = 350;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function upstreamError(status, text) {
+    let detail = '';
+    try {
+        const j = JSON.parse(text);
+        detail = (j && j.error && (j.error.message || (typeof j.error === 'string' ? j.error : ''))) || (j && j.message) || '';
+    } catch (_) {
+        detail = String(text || '').slice(0, 200);
+    }
+    return new AiError(502, 'ai_upstream', 'AI 接口返回 ' + status + (detail ? '：' + String(detail).slice(0, 300) : ''));
+}
+
 /**
- * 调用 OpenAI 兼容的 /chat/completions，返回 { reply, commands, risk, model }。
- * 失败时抛出 AiError（带 HTTP 状态码与错误码，便于路由层原样返回）。
+ * 调用 OpenAI 兼容的 /chat/completions，返回 { reply, commands, risk, model, elapsedMs, usage }。
+ * 对网络错误、429 与 5xx 自动重试一次；失败时抛出 AiError（带 HTTP 状态码与错误码）。
  */
 export async function aiChat(env, input) {
     const cfg = aiConfig(env);
@@ -270,38 +286,44 @@ export async function aiChat(env, input) {
         throw new AiError(500, 'ai_bad_config', 'API_URL 必须使用 http 或 https 协议');
     }
 
+    const startedAt = Date.now();
     const messages = buildMessages(input);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
-    let res;
-    try {
-        res = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + cfg.key },
-            body: JSON.stringify({ model: cfg.model, messages, temperature: 0.2, stream: false }),
-            signal: controller.signal,
-        });
-    } catch (e) {
-        clearTimeout(timer);
-        if (e && e.name === 'AbortError') throw new AiError(504, 'ai_timeout', 'AI 接口响应超时（' + UPSTREAM_TIMEOUT_MS / 1000 + ' 秒），请稍后重试');
-        throw new AiError(502, 'ai_unreachable', '无法连接 AI 接口：' + String((e && e.message) || e));
-    }
-    clearTimeout(timer);
+    const payload = JSON.stringify({ model: cfg.model, messages, temperature: 0.2, stream: false });
+    const headers = { 'content-type': 'application/json', authorization: 'Bearer ' + cfg.key };
 
+    let res = null;
     let text = '';
-    try {
-        text = await res.text();
-    } catch (_) {}
-    if (!res.ok) {
-        let detail = '';
+    let lastErr = null;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        if (attempt > 0) await sleep(RETRY_DELAY_MS);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
         try {
-            const j = JSON.parse(text);
-            detail = (j && j.error && (j.error.message || (typeof j.error === 'string' ? j.error : ''))) || (j && j.message) || '';
-        } catch (_) {
-            detail = String(text || '').slice(0, 200);
+            res = await fetch(endpoint, { method: 'POST', headers, body: payload, signal: controller.signal });
+            try {
+                text = await res.text();
+            } catch (_) {
+                text = '';
+            }
+            clearTimeout(timer);
+            if (!res.ok && (res.status === 429 || res.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
+                lastErr = upstreamError(res.status, text);
+                continue;
+            }
+            break;
+        } catch (e) {
+            clearTimeout(timer);
+            if (e && e.name === 'AbortError') {
+                throw new AiError(504, 'ai_timeout', 'AI 接口响应超时（' + UPSTREAM_TIMEOUT_MS / 1000 + ' 秒），请稍后重试');
+            }
+            lastErr = new AiError(502, 'ai_unreachable', '无法连接 AI 接口：' + String((e && e.message) || e));
+            if (attempt < MAX_ATTEMPTS - 1) continue;
+            throw lastErr;
         }
-        throw new AiError(502, 'ai_upstream', 'AI 接口返回 ' + res.status + (detail ? '：' + String(detail).slice(0, 300) : ''));
     }
+    if (!res) throw lastErr || new AiError(502, 'ai_unreachable', '无法连接 AI 接口');
+    if (!res.ok) throw lastErr || upstreamError(res.status, text);
+
     let data;
     try {
         data = JSON.parse(text);
@@ -323,10 +345,20 @@ export async function aiChat(env, input) {
         throw new AiError(502, 'ai_empty', 'AI 没有返回内容');
     }
     const out = parseAiReply(content);
+    const rawUsage = data && data.usage && typeof data.usage === 'object' ? data.usage : null;
+    const usage = rawUsage
+        ? {
+              promptTokens: Number(rawUsage.prompt_tokens) || 0,
+              completionTokens: Number(rawUsage.completion_tokens) || 0,
+              totalTokens: Number(rawUsage.total_tokens) || 0,
+          }
+        : null;
     return {
         reply: out.reply,
         commands: out.commands,
         risk: out.risk,
         model: (data && typeof data.model === 'string' && data.model) || cfg.model,
+        elapsedMs: Date.now() - startedAt,
+        usage,
     };
 }

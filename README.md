@@ -128,10 +128,13 @@ npx wrangler secret put WEBSSH_SETUP_TOKEN   # 必须设置，否则拒绝初始
 其他细节：
 
 - **高风险二次确认**：手动点击高风险命令（或「执行全部」）会先弹出确认框，不会一点就跑；失败/超时的输出默认展开，失败后出现「让 AI 分析失败原因」，请求失败/停止后可点「重试」；未执行或中断的命令可点「执行全部」重新依次执行；
-- **引用选中内容**：在终端中选中文本后点输入框下方的「引用选中」，选中的内容会作为本次提问的上下文发给 AI（用户消息里也会显示引用摘要）；
+- **引用选中内容**：在终端中选中文本后点输入框下方的「引用选中」（触屏长按选区菜单也有「问 AI」），选中的内容会作为本次提问的上下文发给 AI（用户消息里也会显示引用摘要）；
+- **环境上下文更完整**：除系统/包管理器/root/systemd/sudo 外，还会读取 shell 通过 OSC 7 上报的当前目录（`cwd`）一并提供给模型；
+- **耗时与用量**：每条 AI 回复底部显示模型、响应耗时与 token 用量（上游返回 `usage` 时），每条命令显示执行耗时；
+- **上游重试**：AI 接口网络错误、429 或 5xx 会自动重试一次；
 - **对话持久化**：对话按 `主机:端口:用户名` 存在当前标签页的 `sessionStorage` 中，刷新页面或重连后自动恢复（关闭标签页即清除），「清空」会同时清掉本地记录；
 - **快捷开关**：`Alt+A` 开关 AI 面板；输入框随内容自动增高；
-- AI 回复支持轻量 Markdown（代码块、行内代码、加粗）渲染；单条命令等待上限 10 分钟（可在终端里继续与 `sudo` 密码提示交互）；设置页会显示 AI 是否已配置及当前模型。
+- AI 回复支持轻量 Markdown（代码块、行内代码、加粗）渲染；单条命令等待上限 10 分钟（可在终端里继续与 `sudo` 密码提示交互）；设置页会显示 AI 是否已配置及当前模型，并提供「测试连接」按钮。
 
 ### 环境变量
 
@@ -150,6 +153,8 @@ npx wrangler secret put API_KEY
 # API_URL / MODEL 可写在 wrangler.jsonc 的 vars 里（见注释），或在控制台添加
 npx wrangler deploy
 ```
+
+本地开发可复制 `.dev.vars.example` 为 `.dev.vars` 并填入 `API_KEY` / `API_URL` / `MODEL`（`.dev.vars` 含密钥，不要提交到仓库）。
 
 也可以直接改 `wrangler.jsonc`：
 
@@ -200,7 +205,7 @@ SSH 协议栈自研（`src/ssh/`），只用 WebCrypto：`curve25519-sha256` 与
 ```bash
 npm install
 npx wrangler dev        # http://127.0.0.1:8787
-npm test                # 222 个用例，无需 Cloudflare / sshd / 浏览器
+npm test                # 224 个用例，无需 Cloudflare / sshd / 浏览器
 npm run test:e2e        # 6 个用例，ssh2 起真实本地 sshd（与 npm test 里的同款用例单独跑）
 npx wrangler deploy     # 需先 wrangler login
 ```

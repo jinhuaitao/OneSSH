@@ -14,7 +14,7 @@ const OS_DETECT_CMD =
     'echo "@@SUDO $(command -v sudo >/dev/null 2>&1 && echo 1 || echo 0)"; ' +
     'echo "@@PKG $(for p in apt-get dnf yum apk pacman zypper; do command -v $p >/dev/null 2>&1 && printf \'%s \' "$p"; done)"';
 
-const AI_SUGGESTIONS = ['安装 nginx', '查看磁盘占用', '查看系统信息', '更新系统软件包'];
+const AI_SUGGESTIONS = ['安装 nginx', '查看磁盘占用', '查看系统信息', '更新系统软件包', '查看端口占用', '查看内存占用'];
 // AI 单条命令等待上限：安装类命令在慢机器/慢网络下可能超过 5 分钟
 const AI_CMD_TIMEOUT = 600000;
 // 每条命令最多捕获的输出字节与展示字符数
@@ -628,6 +628,19 @@ export function createTerminalView(cfg) {
             el('button', { type: 'button', class: primary ? 'primary' : '', text: label, onclick: (ev) => { ev.stopPropagation(); fn(); } });
         pressMenu = el('div', { class: 'sel-bar on press-menu', role: 'menu' }, [
             mk('复制', () => copy(pressSelText() || (window.getSelection() || {}).toString() || (picked && picked.text) || '', '已复制'), true),
+            mk('问 AI', () => {
+                const text = pressSelText() || (window.getSelection() || {}).toString() || (picked && picked.text) || '';
+                hidePressMenu(true);
+                if (!text) {
+                    toast('没有选中内容', 'err');
+                    return;
+                }
+                if (state.activeId !== s.id) setActive(s.id);
+                toggleAiPanel(true);
+                setAiQuote(s, text);
+                const input = $('#ai-input');
+                if (input) setTimeout(() => input.focus(), 60);
+            }, false),
             mk('全选', () => copy(allBufferText(s), '已复制全部输出'), false),
             mk('粘贴', async () => {
                 hidePressMenu(true);
@@ -1141,6 +1154,8 @@ export function createTerminalView(cfg) {
             if (Array.isArray(m.commands)) item.commands = m.commands.filter((c) => typeof c === 'string').slice(0, 12);
             if (m.risk) item.risk = String(m.risk);
             if (m.model) item.model = String(m.model);
+            if (m.elapsedMs) item.elapsedMs = Number(m.elapsedMs) || 0;
+            if (m.usage && typeof m.usage === 'object') item.usage = m.usage;
             if (typeof m.retryText === 'string' && m.retryText) item.retryText = m.retryText.slice(0, 4000);
             if (m.execState === 'done' || m.execState === 'stopped' || m.execState === 'failed') item.execState = m.execState;
             else if (m.execState === 'running') item.execState = 'stopped';
@@ -1150,6 +1165,7 @@ export function createTerminalView(cfg) {
                     if (!r || typeof r !== 'object') return null;
                     const res = { state: r.state === 'running' ? 'stopped' : String(r.state || '') };
                     if (r.code != null) res.code = r.code;
+                    if (r.ms != null) res.ms = Number(r.ms) || 0;
                     if (typeof r.output === 'string' && r.output) res.output = r.output.slice(-2000);
                     return res;
                 });
@@ -1243,6 +1259,7 @@ export function createTerminalView(cfg) {
                 if (s.os.id) extra.push('id=' + s.os.id);
                 if (s.os.arch) extra.push(s.os.arch);
                 if (s.os.hostname) extra.push('主机名 ' + s.os.hostname);
+                if (s.cwd) extra.push('目录 ' + s.cwd);
                 if (s.os.system) extra.push(s.os.hasSystemd ? 'systemd 可用' : '无 systemd');
                 if (s.os.system) extra.push(s.os.hasSudo ? 'sudo 可用' : '无 sudo');
                 osEl.title = '自动识别的系统环境' + (extra.length ? '（' + extra.join('，') + '）' : '');
@@ -1269,13 +1286,20 @@ export function createTerminalView(cfg) {
         if (stopBtn) stopBtn.hidden = !s || !(s.ai.busy || s.ai.executing);
     }
 
+    function fmtAiMs(ms) {
+        if (!ms || ms < 0) return '';
+        return ms < 1000 ? Math.round(ms) + 'ms' : (ms / 1000).toFixed(1) + 's';
+    }
+
     function aiExecStatusText(r) {
         if (!r || !r.state) return '';
         if (r.state === 'running') return '执行中…';
-        if (r.state === 'done') return '完成（退出码 0）';
-        if (r.state === 'failed') return '失败' + (r.code != null ? '（退出码 ' + r.code + '）' : '');
-        if (r.state === 'timeout') return '超时（命令可能仍在运行）';
-        if (r.state === 'stopped') return '已停止';
+        const dur = fmtAiMs(r.ms);
+        const suffix = dur ? '，' + dur : '';
+        if (r.state === 'done') return '完成（退出码 0' + suffix + '）';
+        if (r.state === 'failed') return '失败' + (r.code != null ? '（退出码 ' + r.code + suffix + '）' : suffix ? '（' + dur + '）' : '');
+        if (r.state === 'timeout') return '超时（命令可能仍在运行' + suffix + '）';
+        if (r.state === 'stopped') return '已停止' + (dur ? '（' + dur + '）' : '');
         if (r.state === 'skipped') return '已跳过';
         return '';
     }
@@ -1405,6 +1429,8 @@ export function createTerminalView(cfg) {
             if (!m.pending && m.role !== 'error') {
                 const meta = [];
                 if (m.model) meta.push(m.model);
+                if (m.elapsedMs) meta.push((m.elapsedMs / 1000).toFixed(1) + 's');
+                if (m.usage && m.usage.totalTokens) meta.push(m.usage.totalTokens + ' tokens');
                 if (m.execState === 'running') meta.push('正在终端中执行…');
                 if (m.execState === 'done') meta.push('命令执行结束');
                 if (m.execState === 'stopped') meta.push('已停止执行');
@@ -1439,8 +1465,11 @@ export function createTerminalView(cfg) {
         renderAiMessages();
         updateAiEnv();
         try {
+            const t0 = Date.now();
             const r = await runInTerminal(s, msg.commands[ci], AI_CMD_TIMEOUT);
-            msg.execResults[ci] = resultFromRun(r);
+            const res = resultFromRun(r);
+            res.ms = Date.now() - t0;
+            msg.execResults[ci] = res;
         } catch (e) {
             msg.execResults[ci] = { state: 'failed', code: null, output: '' };
             toast(String((e && e.message) || e), 'err');
@@ -1474,8 +1503,10 @@ export function createTerminalView(cfg) {
                 }
                 msg.execResults[i] = { state: 'running' };
                 renderAiMessages();
+                const t0 = Date.now();
                 const r = await runInTerminal(s, msg.commands[i], AI_CMD_TIMEOUT);
                 const res = resultFromRun(r);
+                res.ms = Date.now() - t0;
                 msg.execResults[i] = res;
                 if (res.state !== 'done') {
                     // 超时 / 被停止 / 失败都停下，避免后续命令在错误的状态上继续执行
@@ -1550,6 +1581,7 @@ export function createTerminalView(cfg) {
                     host: s.host || '',
                     username: s.username || '',
                     os: aiOsContext(os),
+                    cwd: s.cwd || '',
                     lastOutput,
                     lastResult,
                     selection: quote,
@@ -1563,6 +1595,8 @@ export function createTerminalView(cfg) {
             pending.commands = Array.isArray(res.commands) ? res.commands : [];
             pending.risk = res.risk || 'low';
             pending.model = res.model || '';
+            pending.elapsedMs = Number(res.elapsedMs) || 0;
+            pending.usage = res.usage && typeof res.usage === 'object' ? res.usage : null;
             s.ai.history.push({ role: 'user', content: text });
             s.ai.history.push({
                 role: 'assistant',
@@ -2086,6 +2120,7 @@ export function createTerminalView(cfg) {
             hist: [],
             rtt: null,
             os: null,
+            cwd: '',
             pingTimer: null,
             tabEl: null,
             _ui: null,
@@ -2107,6 +2142,20 @@ export function createTerminalView(cfg) {
         };
         state.sessions.push(s);
         loadAiChat(s);
+        // 监听 shell 通过 OSC 7 上报的当前目录（zsh/bash 配置后可用），作为 AI 上下文
+        try {
+            if (term.parser && typeof term.parser.registerOscHandler === 'function') {
+                term.parser.registerOscHandler(7, (data) => {
+                    try {
+                        let p = String(data || '').trim();
+                        if (!p) return true;
+                        if (p.startsWith('file://')) p = decodeURIComponent(new URL(p).pathname || '');
+                        if (p && p.startsWith('/')) s.cwd = p.slice(0, 300);
+                    } catch (_) {}
+                    return true;
+                });
+            }
+        } catch (_) {}
         renderTabs();
 
         term.onData((data) => sendInput(s, data));
@@ -2204,6 +2253,7 @@ export function createTerminalView(cfg) {
         s.hist = [];
         s.rtt = null;
         s.os = null;
+        s.cwd = '';
         s.term.reset();
         updateTab(s);
         renderHostbar();

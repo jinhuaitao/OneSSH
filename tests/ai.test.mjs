@@ -56,6 +56,26 @@ function okCompletion(content, model) {
 
 /* ------------------------------------------------------------------ 配置 */
 
+test('环境变量契约：API_KEY / API_URL / MODEL 三个参数必须一直保留', () => {
+    // 这三个名字是部署配置的一部分：后续重构不得改名、删除或硬编码替代
+    const cfg = aiConfig({ API_KEY: 'k-1', API_URL: 'https://llm.example/v1', MODEL: 'model-x' });
+    assert.equal(cfg.configured, true);
+    assert.equal(cfg.key, 'k-1');
+    assert.equal(cfg.url, 'https://llm.example/v1');
+    assert.equal(cfg.model, 'model-x');
+    assert.deepEqual(cfg.missing, []);
+
+    for (const name of ['API_KEY', 'API_URL', 'MODEL']) {
+        const partial = Object.assign({ API_KEY: 'k-1', API_URL: 'https://llm.example/v1', MODEL: 'model-x' }, { [name]: '' });
+        const c = aiConfig(partial);
+        assert.equal(c.configured, false, name + ' 缺失时不应视为已配置');
+        assert.deepEqual(c.missing, [name]);
+        const st = aiStatus(partial);
+        assert.deepEqual(st.missing, [name]);
+        assert.equal(st.configured, false);
+    }
+});
+
 test('AI 配置：缺少环境变量时列出缺失项，且不回传密钥', () => {
     const st = aiStatus({});
     assert.equal(st.configured, false);
@@ -133,12 +153,16 @@ test('提示词：把识别出的系统、包管理器与 root 身份告诉模�
     assert.equal(msgs[msgs.length - 1].content, '安装nginx');
 });
 
-test('提示词：引用终端选中内容作为本次提问对象', () => {
+test('提示词：引用终端选中内容与当前目录', () => {
     const msgs = buildMessages({
         message: '这是什么错误？',
-        context: { selection: 'nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)' },
+        context: {
+            cwd: '/var/www/app',
+            selection: 'nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)',
+        },
     });
     const sys = msgs[0].content;
+    assert.match(sys, /当前目录：\/var\/www\/app/);
     assert.match(sys, /用户在终端中选中的内容/);
     assert.match(sys, /Address already in use/);
 });
@@ -324,6 +348,76 @@ test('aiChat 直接调用：API_URL 非法时报配置错误', async () => {
     await assert.rejects(() => aiChat(env, { message: 'hi' }), (e) => e instanceof AiError && e.code === 'ai_bad_config');
     const badProto = makeEnv({ API_KEY: 'k', API_URL: 'ftp://example.com/v1', MODEL: 'm' });
     await assert.rejects(() => aiChat(badProto, { message: 'hi' }), (e) => e instanceof AiError && e.code === 'ai_bad_config');
+});
+
+test('aiChat 对 5xx 与网络错误自动重试一次，成功时返回耗时与 token 用量', async () => {
+    const env = makeEnv({ API_KEY: 'k', API_URL: 'https://llm.example/v1', MODEL: 'm' });
+    const content = JSON.stringify({ reply: 'ok', commands: ['echo hi'], risk: 'low' });
+    const okBody = {
+        model: 'm',
+        choices: [{ message: { content } }],
+        usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+    };
+
+    // 第一次 503，第二次成功
+    let calls = 0;
+    let out = await withFetch(
+        async () => {
+            calls++;
+            if (calls === 1) return new Response('upstream busy', { status: 503 });
+            return new Response(JSON.stringify(okBody), { status: 200 });
+        },
+        () => aiChat(env, { message: 'hi' })
+    );
+    assert.equal(calls, 2, '5xx 应当重试一次');
+    assert.equal(out.reply, 'ok');
+    assert.deepEqual(out.commands, ['echo hi']);
+    assert.deepEqual(out.usage, { promptTokens: 120, completionTokens: 30, totalTokens: 150 });
+    assert.equal(typeof out.elapsedMs, 'number');
+    assert.ok(out.elapsedMs >= 0);
+
+    // 第一次网络异常，第二次成功
+    calls = 0;
+    out = await withFetch(
+        async () => {
+            calls++;
+            if (calls === 1) throw new Error('connection reset');
+            return new Response(JSON.stringify(okBody), { status: 200 });
+        },
+        () => aiChat(env, { message: 'hi' })
+    );
+    assert.equal(calls, 2, '网络错误应当重试一次');
+    assert.equal(out.reply, 'ok');
+
+    // 连续两次 500：仍然失败，且只尝试两次
+    calls = 0;
+    await assert.rejects(
+        () =>
+            withFetch(
+                async () => {
+                    calls++;
+                    return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 });
+                },
+                () => aiChat(env, { message: 'hi' })
+            ),
+        (e) => e instanceof AiError && e.code === 'ai_upstream' && /500/.test(e.message)
+    );
+    assert.equal(calls, 2);
+
+    // 4xx（非 429）不重试
+    calls = 0;
+    await assert.rejects(
+        () =>
+            withFetch(
+                async () => {
+                    calls++;
+                    return new Response(JSON.stringify({ error: { message: 'bad key' } }), { status: 401 });
+                },
+                () => aiChat(env, { message: 'hi' })
+            ),
+        (e) => e instanceof AiError && e.code === 'ai_upstream'
+    );
+    assert.equal(calls, 1, '401 不应重试');
 });
 
 test('aiChat 兼容 choices[0].text 与 output_text 响应形态', async () => {

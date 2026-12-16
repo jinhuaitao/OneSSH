@@ -1761,19 +1761,42 @@ function openSettings() {
         sizeVal.textContent = sizeIn.value + ' px';
     });
     const recordIn = el('input', { type: 'checkbox', checked: !!state.settings.record });
-    const aiBox = el('div', { class: 'muted-sm', text: 'AI 助手：正在检查配置…' });
+    const aiStatusText = el('span', { text: 'AI 助手：正在检查配置…' });
+    const aiTestBtn = el('button', { class: 'btn sm', type: 'button', text: '测试连接' });
+    const aiBox = el('div', { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap' }, [aiStatusText, aiTestBtn]);
     api('/api/ai/status')
         .then((st) => {
             if (st && st.configured) {
-                aiBox.textContent = 'AI 助手：已配置（模型 ' + st.model + '），在终端页点「AI」即可使用';
+                aiStatusText.textContent = 'AI 助手：已配置（模型 ' + st.model + '），在终端页点「AI」即可使用';
             } else {
                 const miss = st && st.missing && st.missing.length ? st.missing : ['API_KEY', 'API_URL', 'MODEL'];
-                aiBox.textContent = 'AI 助手：未配置，请在 Worker 环境变量中设置 ' + miss.join('、');
+                aiStatusText.textContent = 'AI 助手：未配置，请在 Worker 环境变量中设置 ' + miss.join('、');
             }
         })
         .catch(() => {
-            aiBox.textContent = 'AI 助手：无法获取配置状态';
+            aiStatusText.textContent = 'AI 助手：无法获取配置状态';
         });
+    aiTestBtn.addEventListener('click', async () => {
+        if (aiTestBtn.disabled) return;
+        aiTestBtn.disabled = true;
+        aiTestBtn.textContent = '测试中…';
+        try {
+            const res = await api('/api/ai/chat', {
+                method: 'POST',
+                body: { message: '连接测试：请只回复「连接正常」，commands 返回空数组。' },
+            });
+            const reply = String((res && res.reply) || 'OK')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 40);
+            toast('AI 连接正常：' + reply);
+        } catch (e) {
+            toast((e && e.message) || 'AI 连接失败', 'err');
+        } finally {
+            aiTestBtn.disabled = false;
+            aiTestBtn.textContent = '测试连接';
+        }
+    });
 
     const curIn = el('input', { type: 'password', autocomplete: 'current-password', name: 'cur-password' });
     const nextIn = el('input', { type: 'password', autocomplete: 'new-password', name: 'next-password', placeholder: '至少 10 位' });
